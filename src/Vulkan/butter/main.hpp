@@ -246,7 +246,8 @@ public:
         deviceHelper->device.freeHost((void*)outputScoresCPU);
     }
     //if dstp is NULL, distmap won't be retrieved
-    std::tuple<double, double, double> run(const uint8_t *dstp, int64_t dststride, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3]){
+    //onDevice: bit 0, srcp1's planes are device addresses (Converter::placeDeviceInput); bit 1, srcp2's
+    std::tuple<double, double, double> run(const uint8_t *dstp, int64_t dststride, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3], int onDevice = 0){
         //we need to record buffer 1 and 3, where 1 is putting frame on GPU and 3 is retrieving distmap if wanted
         auto& cmdBuffs = commandPool->primaryCommandBuffers;
 
@@ -255,8 +256,8 @@ public:
         resetCmdBuffer(uploadCmd);
         beginCmdBuffer(uploadCmd);
         size_t tempSizeConverter1 = converter1.getTempMemoryNeeded();
-        converter1.placeUpload(uploadCmd, srcp1, lineSize, converterTempMemory);
-        converter2.placeUpload(uploadCmd, srcp2, lineSize2, converterTempMemory+tempSizeConverter1);
+        converter1.placeInput(uploadCmd, srcp1, lineSize, converterTempMemory, onDevice & 1);
+        converter2.placeInput(uploadCmd, srcp2, lineSize2, converterTempMemory+tempSizeConverter1, onDevice & 2);
         endCmdBuffer(uploadCmd);
         resetCmdBuffer(cmdBuffs[1]);
         beginCmdBuffer(cmdBuffs[1]);

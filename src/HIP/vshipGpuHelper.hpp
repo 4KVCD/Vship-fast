@@ -79,3 +79,16 @@ void Vship_PinnedMallocImpl(void** ptr, uint64_t size, int gpu_id){
 void Vship_PinnedFreeImpl(void* ptr, int gpu_id){
     GPU_CHECK(hipHostFree(ptr));
 }
+
+//frames in GPU memory (Vship_ComputeHandlerFromDevice) are the Vulkan build's only
+void Vship_DeviceInputMallocImpl(uint64_t* address, void** handle, uint64_t* allocationBytes, uint32_t* memoryType, uint64_t size, int gpu_id){
+    throw VshipError(NotSupported, __FILE__, __LINE__, "frames in GPU memory are taken by the Vulkan build only");
+}
+
+void Vship_DeviceInputFreeImpl(uint64_t address, int gpu_id){
+    throw VshipError(NotSupported, __FILE__, __LINE__, "frames in GPU memory are taken by the Vulkan build only");
+}
+
+void Vship_SharedDeviceInfoImpl(uint8_t deviceUuid[16], uint8_t driverUuid[16], int gpu_id){
+    throw VshipError(NotSupported, __FILE__, __LINE__, "frames in GPU memory are taken by the Vulkan build only");
+}

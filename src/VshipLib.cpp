@@ -243,12 +243,21 @@ int Vship_GetDetailedLastErrorHandler(Vship_Handle handler, char* out_message, i
     return cppstr.size()+1;
 }
 
-EXPORTPREPROCESS Vship_Exception Vship_ComputeHandler(Vship_Handle handler, void* scoreStruct, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3]){
+//Vship_ComputeHandler, with Vship_ComputeHandlerFromDevice's onDevice (planes in GPU memory: the Vulkan build only)
+#ifdef VULKANBUILD
+#define VSHIP_ON_DEVICE , onDevice
+#else
+#define VSHIP_ON_DEVICE
+#endif
+static Vship_Exception computeHandler(Vship_Handle handler, void* scoreStruct, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3], int onDevice){
     Vship_Exception err = Vship_NoError;
     auto* actualHandler = (HandlerData*)handler;
     Vship_StructType scoreStructType = *(Vship_StructType*)scoreStruct;
 
     try{
+#ifndef VULKANBUILD
+        if (onDevice != 0) throw VshipError(NotSupported, __FILE__, __LINE__, "frames in GPU memory are taken by the Vulkan build only");
+#endif
         switch (actualHandler->metric){
             case SSIMULACRA2:{
                 if (scoreStructType != Vship_StructScoreSSIMULACRA2){
@@ -256,7 +265,7 @@ EXPORTPREPROCESS Vship_Exception Vship_ComputeHandler(Vship_Handle handler, void
                 }
                 auto* scoreOut = (Vship_ScoreSSIMULACRA2*)scoreStruct;
                 auto* implem = (ssimu2::SSIMU2ComputingImplementation*)(actualHandler->implem);
-                scoreOut->score = implem->run(srcp1, srcp2, lineSize, lineSize2);
+                scoreOut->score = implem->run(srcp1, srcp2, lineSize, lineSize2 VSHIP_ON_DEVICE);
                 break;
             }
             case Butteraugli:{
@@ -265,7 +274,7 @@ EXPORTPREPROCESS Vship_Exception Vship_ComputeHandler(Vship_Handle handler, void
                 }
                 auto* scoreOut = (Vship_ScoreButteraugli*)scoreStruct;
                 auto* implem = (butter::ButterComputingImplementation*)(actualHandler->implem);
-                std::tuple<double, double, double> res = implem->run(scoreOut->dstp, scoreOut->dststride, srcp1, srcp2, lineSize, lineSize2);
+                std::tuple<double, double, double> res = implem->run(scoreOut->dstp, scoreOut->dststride, srcp1, srcp2, lineSize, lineSize2 VSHIP_ON_DEVICE);
                 scoreOut->normQ = std::get<0>(res);
                 scoreOut->norm3 = std::get<1>(res);
                 scoreOut->norminf = std::get<2>(res);
@@ -277,7 +286,7 @@ EXPORTPREPROCESS Vship_Exception Vship_ComputeHandler(Vship_Handle handler, void
                 }
                 auto* scoreOut = (Vship_ScoreCVVDP*)scoreStruct;
                 auto* implem = (cvvdp::CVVDPComputingImplementation*)(actualHandler->implem);
-                scoreOut->score = implem->run(scoreOut->dstp, scoreOut->dststride, srcp1, srcp2, lineSize, lineSize2);
+                scoreOut->score = implem->run(scoreOut->dstp, scoreOut->dststride, srcp1, srcp2, lineSize, lineSize2 VSHIP_ON_DEVICE);
                 break;
             }
         }
@@ -287,6 +296,46 @@ EXPORTPREPROCESS Vship_Exception Vship_ComputeHandler(Vship_Handle handler, void
         err = (Vship_Exception)e.type;
     }
     return err;
+}
+
+#undef VSHIP_ON_DEVICE
+
+EXPORTPREPROCESS Vship_Exception Vship_ComputeHandler(Vship_Handle handler, void* scoreStruct, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3]){
+    return computeHandler(handler, scoreStruct, srcp1, srcp2, lineSize, lineSize2, 0);
+}
+
+EXPORTPREPROCESS Vship_Exception Vship_ComputeHandlerFromDevice(Vship_Handle handler, void* scoreStruct, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3], int onDevice){
+    return computeHandler(handler, scoreStruct, srcp1, srcp2, lineSize, lineSize2, onDevice);
+}
+
+EXPORTPREPROCESS Vship_Exception Vship_DeviceInputMalloc(uint64_t* address, void** handle, uint64_t* allocationBytes, uint32_t* memoryType, uint64_t size, int gpu_id){
+    try{
+        Vship_DeviceInputMallocImpl(address, handle, allocationBytes, memoryType, size, gpu_id);
+    } catch (const VshipError& e){
+        lastError = e;
+        return (Vship_Exception)e.type;
+    }
+    return Vship_NoError;
+}
+
+EXPORTPREPROCESS Vship_Exception Vship_DeviceInputFree(uint64_t address, int gpu_id){
+    try{
+        Vship_DeviceInputFreeImpl(address, gpu_id);
+    } catch (const VshipError& e){
+        lastError = e;
+        return (Vship_Exception)e.type;
+    }
+    return Vship_NoError;
+}
+
+EXPORTPREPROCESS Vship_Exception Vship_SharedDeviceInfo(uint8_t deviceUuid[16], uint8_t driverUuid[16], int gpu_id){
+    try{
+        Vship_SharedDeviceInfoImpl(deviceUuid, driverUuid, gpu_id);
+    } catch (const VshipError& e){
+        lastError = e;
+        return (Vship_Exception)e.type;
+    }
+    return Vship_NoError;
 }
 
 EXPORTPREPROCESS Vship_Exception Vship_GetDistmapResolution(Vship_Handle handler, int64_t* width, int64_t* height){

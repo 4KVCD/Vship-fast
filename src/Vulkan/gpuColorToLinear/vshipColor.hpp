@@ -248,6 +248,35 @@ public:
         }
         uploadedSize = uploadBytes;
     }
+    //placeUpload for planes already in this device's memory (inp: the planes' device addresses, in memory
+    //mallocExportedDevice made, which another API on the GPU wrote before this frame is submitted). The planes the
+    //conversion reads each frame (placeToFloat's) are read where they are. Only a luma the pixel conversion reads from
+    //the upload (readsRawLuma: recorded once, at a fixed address) is copied there, device to device. The lines must be
+    //packed (lineSize the plane's width in bytes) and each plane 16-byte aligned, as in the upload's layout.
+    void placeDeviceInput(VkCommandBuffer uploadCmd, const uint8_t* inp[3], const int64_t lineSize[3], VkDeviceAddress tempDevice){
+        for (uint i = 0; i < 3; i++){
+            const VkDeviceAddress plane = (VkDeviceAddress)(uintptr_t)inp[i];
+            if (lineSize[i] != uploadLineSize[i] || plane % 16 != 0) throw VshipError(NotSupported, __FILE__, __LINE__, "frames in GPU memory need packed lines and 16-byte aligned planes");
+            uploadedPlanes[i] = plane;
+            uploadedLineSize[i] = uploadLineSize[i];
+            stagedPlanes[i] = 0;
+        }
+        if (readsRawLuma()){
+            //readsRawLuma means the upload fits in temp, where the conversion reads it
+            const VkDeviceAddress plane = uploadedPlanes[0];
+            uploadedPlanes[0] = tempDevice + uploadOffset[0];
+            deviceHelper->device.memCpyDtoD(uploadCmd, uploadedPlanes[0], plane, uploadLineSize[0]*planeHeight(0));
+        }
+        uploadedSize = 0;  //the planes need not be in one buffer: placeToFloat's barriers are per plane
+    }
+    //placeUpload, or placeDeviceInput for planes in GPU memory (onDevice)
+    void placeInput(VkCommandBuffer uploadCmd, const uint8_t* inp[3], const int64_t lineSize[3], VkDeviceAddress tempDevice, bool onDevice){
+        if (onDevice){
+            placeDeviceInput(uploadCmd, inp, lineSize, tempDevice);
+        } else {
+            placeUpload(uploadCmd, inp, lineSize, tempDevice);
+        }
+    }
     //Packs the planes placeUpload staged into the upload's layout, then converts the planes to float, for the
     //conversion kernels; not the luma when the pixel conversion reads it from the upload itself (readsRawLuma).
     //cmdbuff must run after the upload has completed, and on the device's queue: it is recorded for each frame.
@@ -265,7 +294,11 @@ public:
         for (uint i = firstPlane; i < 3; i++){
             placeConvertToFloatPlane(deviceHelper, cmdbuff, intermediatePlanes[i], uploadedPlanes[i], uploadedLineSize[i], planeWidth(i), planeHeight(i), source_colorspace.sample, source_colorspace.range, source_colorspace.colorFamily, (bool)(i != 0), libjxlArithmetic);
         }
-        std::vector<MemoryBarrierPipeline> barriers = {{uploadedPlanes[0], uploadedSize, VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT}};
+        //each uploaded plane read before it is written again (placeDeviceInput's may be in different buffers)
+        std::vector<MemoryBarrierPipeline> barriers;
+        for (uint i = 0; i < 3; i++){
+            barriers.push_back({uploadedPlanes[i], (size_t)(uploadLineSize[i]*planeHeight(i)), VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT});
+        }
         for (uint i = firstPlane; i < 3; i++){
             barriers.push_back({intermediatePlanes[i], sizeof(float)*planeWidth(i)*planeHeight(i), VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT});
         }

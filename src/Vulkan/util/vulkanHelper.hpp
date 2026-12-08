@@ -446,6 +446,12 @@ class VkDeviceManager{
     std::mutex allocatorPerAddressLock;
     std::map<const void*, std::pair<VkDeviceAddress, size_t>, std::greater<const void*>> hostMapToInfo;
     std::mutex hostMapToInfoLock;
+    //The memory of the buffers mallocExportedDevice made (in allocatorPerAdress without a VMA allocation), by address;
+    //under allocatorPerAddressLock
+    std::map<VkDeviceAddress, VkDeviceMemory> exportedMemory;
+    //vkGetMemoryWin32HandleKHR where the device has VK_KHR_external_memory_win32 (Windows), else null. Called through
+    //an argument structure of its own (MemoryGetWin32HandleInfo) so that windows.h is not needed.
+    PFN_vkVoidFunction getMemoryWin32Handle = nullptr;
     VkDeviceAddress getBufferDevicePointer(VkBuffer& buffer){
         VkDeviceAddress res;
         VkBufferDeviceAddressInfo data;
@@ -482,9 +488,26 @@ class VkDeviceManager{
         createInfo.pNext = &features;
         createInfo.pEnabledFeatures = nullptr;
 
+        //VK_KHR_external_memory_win32 where the driver has it, so that mallocExportedDevice can give memory to another
+        //API on the GPU (a video decoder writing frames straight into it)
+        const char* exportExtension = "VK_KHR_external_memory_win32";
+        uint32_t extensionCount = 0;
+        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, nullptr);
+        std::vector<VkExtensionProperties> extensions(extensionCount);
+        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, extensions.data());
+        bool canExport = false;
+        for (const VkExtensionProperties& extension : extensions){
+            if (strcmp(extension.extensionName, exportExtension) == 0) canExport = true;
+        }
+        if (canExport){
+            createInfo.enabledExtensionCount = 1;
+            createInfo.ppEnabledExtensionNames = &exportExtension;
+        }
+
         if (vkCreateDevice(physicalDevice, &createInfo, nullptr, &device) != VK_SUCCESS) {
             THROW_ERROR("failed to create logical device!");
         }
+        if (canExport) getMemoryWin32Handle = vkGetDeviceProcAddr(device, "vkGetMemoryWin32HandleKHR");
         vkGetDeviceQueue(device, queueFamily.indices.value(), 0, &queue);
         uploadQueue = queue;
         if (transferFamily.has_value()) vkGetDeviceQueue(device, transferFamily.value(), 0, &uploadQueue);
@@ -561,13 +584,20 @@ public:
     //whether the device is MoltenVK, Vulkan on Metal: its shaders are rewritten for it (metalShaders.hpp) and its
     //kernels get metalShaders' z pushed after their arguments
     bool isMoltenVK = false;
+    //the GPU and driver (VkPhysicalDeviceIDProperties), which a Vulkan device importing mallocExportedDevice's memory
+    //must match
+    uint8_t deviceUUID[VK_UUID_SIZE] = {};
+    uint8_t driverUUID[VK_UUID_SIZE] = {};
     VkDeviceManager(VkInstance& instance, VkPhysicalDevice& physicalDevice){
         queueFamily = findQueueFamilies(physicalDevice);
         transferFamily = findTransferOnlyQueueFamily(physicalDevice);
-        VkPhysicalDeviceVulkan12Properties properties12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+        VkPhysicalDeviceIDProperties idProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceVulkan12Properties properties12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, &idProperties};
         VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &properties12};
         vkGetPhysicalDeviceProperties2(physicalDevice, &properties);
         isMoltenVK = properties12.driverID == VK_DRIVER_ID_MOLTENVK;
+        memcpy(deviceUUID, idProperties.deviceUUID, VK_UUID_SIZE);
+        memcpy(driverUUID, idProperties.driverUUID, VK_UUID_SIZE);
         createLogicalDevice(physicalDevice);
         vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
         initVmaAllocator(instance, physicalDevice);
@@ -672,6 +702,82 @@ public:
     VkDeviceAddress mallocDevice(size_t size){
         return malloc(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0).first;
     }
+    //Whether mallocExportedDevice works on this device (Windows, with VK_KHR_external_memory_win32)
+    bool exportsMemory() const {
+        return getMemoryWin32Handle != nullptr;
+    }
+    //Device memory of `size` bytes for another API on this GPU to write into (a video decoder's frames, which the
+    //metrics then read without a trip through host memory), as a dedicated allocation exported as an opaque Win32
+    //handle: CUDA's cuImportExternalMemory and Vulkan's VkImportMemoryWin32HandleInfoKHR take it. Returns its address
+    //here; *handle is closed by the caller once imported, *allocationBytes is the size the importer is told and
+    //*memoryType the type an importing Vulkan device allocates it as. Freed with freeDevice.
+    VkDeviceAddress mallocExportedDevice(size_t size, void** handle, uint64_t* allocationBytes, uint32_t* memoryType){
+        if (!exportsMemory()) THROW_ERROR("this GPU's driver cannot share memory with another API");
+        VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};
+        bufferInfo.size = size;
+        bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        //used by both queue families when there is a transfer queue, as malloc's buffers
+        const uint32_t families[2] = {queueFamily.indices.value(), transferFamily.value_or(0)};
+        if (transferFamily.has_value()){
+            bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            bufferInfo.queueFamilyIndexCount = 2;
+            bufferInfo.pQueueFamilyIndices = families;
+        }
+        VkBuffer buffer;
+        if (vkCreateBuffer(device, &bufferInfo, nullptr, &buffer) != VK_SUCCESS) THROW_ERROR("Failed to create a shared buffer");
+        VkMemoryRequirements requirements;
+        vkGetBufferMemoryRequirements(device, buffer, &requirements);
+        int type = -1;
+        for (uint32_t i = 0; i < memProps.memoryTypeCount && type < 0; i++){
+            if ((requirements.memoryTypeBits & (1u << i)) && (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) type = (int)i;
+        }
+        if (type < 0){
+            vkDestroyBuffer(device, buffer, nullptr);
+            THROW_ERROR("No GPU memory type can be shared");
+        }
+        //an allocation of this buffer alone (what the importer is told it is), with a device address
+        VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        dedicated.buffer = buffer;
+        VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &dedicated};
+        exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &exportInfo};
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
+        allocate.allocationSize = requirements.size;
+        allocate.memoryTypeIndex = (uint32_t)type;
+        VkDeviceMemory memory;
+        if (vkAllocateMemory(device, &allocate, nullptr, &memory) != VK_SUCCESS){
+            vkDestroyBuffer(device, buffer, nullptr);
+            THROW_ERROR("Failed to allocate shared GPU memory");
+        }
+        //VkMemoryGetWin32HandleInfoKHR's layout, which vulkan_win32.h declares only beside windows.h
+        struct MemoryGetWin32HandleInfo{
+            VkStructureType sType;
+            const void* pNext;
+            VkDeviceMemory memory;
+            VkExternalMemoryHandleTypeFlagBits handleType;
+        };
+        using GetMemoryWin32Handle = VkResult (VKAPI_PTR*)(VkDevice, const MemoryGetWin32HandleInfo*, void**);
+        const MemoryGetWin32HandleInfo handleInfo{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR, nullptr, memory, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT};
+        void* exported = nullptr;
+        if (vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS
+            || ((GetMemoryWin32Handle)getMemoryWin32Handle)(device, &handleInfo, &exported) != VK_SUCCESS){
+            vkDestroyBuffer(device, buffer, nullptr);
+            vkFreeMemory(device, memory, nullptr);
+            THROW_ERROR("Failed to share GPU memory");
+        }
+        const VkDeviceAddress address = getBufferDevicePointer(buffer);
+        allocatorPerAddressLock.lock();
+        allocatorPerAdress.emplace(address, std::make_pair((VmaAllocation)VK_NULL_HANDLE, buffer));
+        exportedMemory.emplace(address, memory);
+        allocatorPerAddressLock.unlock();
+        *handle = exported;
+        *allocationBytes = requirements.size;
+        *memoryType = (uint32_t)type;
+        return address;
+    }
     void freeDevice(VkDeviceAddress address){
         allocatorPerAddressLock.lock();
         if (allocatorPerAdress.find(address) == allocatorPerAdress.end()) {
@@ -680,7 +786,19 @@ public:
         }
         auto [allocation, buffer] = allocatorPerAdress[address];
         allocatorPerAdress.erase(address);
+        auto exported = exportedMemory.find(address);
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        if (exported != exportedMemory.end()){
+            memory = exported->second;
+            exportedMemory.erase(exported);
+        }
         allocatorPerAddressLock.unlock();
+        if (memory != VK_NULL_HANDLE){
+            //mallocExportedDevice's (never on MoltenVK, so destroyed at once)
+            vkDestroyBuffer(device, buffer, nullptr);
+            vkFreeMemory(device, memory, nullptr);
+            return;
+        }
         destroyBuffer(buffer, allocation);
     }
     //works even if ptr isnt the original. As long as ptr is in range of host allocated memory it's good

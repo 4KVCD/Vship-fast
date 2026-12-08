@@ -130,7 +130,8 @@ public:
         deviceHelper->device.freeDevice(converterTempMemory);
         deviceHelper->device.freeHost((void*)sumsCPU);
     }
-    double run(const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3]){
+    //onDevice: bit 0, srcp1's planes are device addresses (Converter::placeDeviceInput); bit 1, srcp2's
+    double run(const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3], int onDevice = 0){
         auto& cmdBuffs = commandPool->primaryCommandBuffers;
 
         //copies to the GPU on the upload queue, conversion to float at the start of the compute work
@@ -138,8 +139,8 @@ public:
         resetCmdBuffer(uploadCmd);
         beginCmdBuffer(uploadCmd);
         size_t tempSizeConverter1 = converter1.getTempMemoryNeeded();
-        converter1.placeUpload(uploadCmd, srcp1, lineSize, converterTempMemory);
-        converter2.placeUpload(uploadCmd, srcp2, lineSize2, converterTempMemory+tempSizeConverter1);
+        converter1.placeInput(uploadCmd, srcp1, lineSize, converterTempMemory, onDevice & 1);
+        converter2.placeInput(uploadCmd, srcp2, lineSize2, converterTempMemory+tempSizeConverter1, onDevice & 2);
         endCmdBuffer(uploadCmd);
         resetCmdBuffer(cmdBuffs[1]);
         beginCmdBuffer(cmdBuffs[1]);

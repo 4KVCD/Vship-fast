@@ -95,3 +95,27 @@ void Vship_PinnedFreeImpl(void* ptr, int gpu_id){
         throw VshipError(BadPointer, __FILE__, __LINE__, e.what());
     }
 }
+
+void Vship_DeviceInputMallocImpl(uint64_t* address, void** handle, uint64_t* allocationBytes, uint32_t* memoryType, uint64_t size, int gpu_id){
+    VkDeviceManager& device = getGlobalVulkanInstance().get(gpu_id)->device;
+    if (!device.exportsMemory()) throw VshipError(NotSupported, __FILE__, __LINE__, "this GPU's driver cannot share memory with another API");
+    try{
+        *address = device.mallocExportedDevice(size, handle, allocationBytes, memoryType);
+    } catch(std::runtime_error& e){
+        throw VshipError(OutOfVRAM, __FILE__, __LINE__, e.what());
+    }
+}
+
+void Vship_DeviceInputFreeImpl(uint64_t address, int gpu_id){
+    try{
+        getGlobalVulkanInstance().get(gpu_id)->device.freeDevice(address);
+    } catch(std::runtime_error& e){
+        throw VshipError(BadPointer, __FILE__, __LINE__, e.what());
+    }
+}
+
+void Vship_SharedDeviceInfoImpl(uint8_t deviceUuid[16], uint8_t driverUuid[16], int gpu_id){
+    const VkDeviceManager& device = getGlobalVulkanInstance().get(gpu_id)->device;
+    memcpy(deviceUuid, device.deviceUUID, VK_UUID_SIZE);
+    memcpy(driverUuid, device.driverUUID, VK_UUID_SIZE);
+}

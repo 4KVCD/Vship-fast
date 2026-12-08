@@ -334,13 +334,14 @@ public:
         deviceHelper->device.freeHost((void*)outputScoresCPU);
     }
     //records the copies of the two frames to the GPU, for the upload queue: placeLoadImageToRing's conversion uses them
-    VkCommandBuffer recordUpload(const uint8_t *srcp1[3], const uint8_t *srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3]){
+    //onDevice: bit 0, srcp1's planes are device addresses (Converter::placeDeviceInput); bit 1, srcp2's
+    VkCommandBuffer recordUpload(const uint8_t *srcp1[3], const uint8_t *srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3], int onDevice){
         VkCommandBuffer uploadCmd = uploadPool->primaryCommandBuffers[0];
         resetCmdBuffer(uploadCmd);
         beginCmdBuffer(uploadCmd);
         size_t tempSizeConverter1 = converter1.getTempMemoryNeeded();
-        converter1.placeUpload(uploadCmd, srcp1, lineSize, converterTempMemory);
-        converter2.placeUpload(uploadCmd, srcp2, lineSize2, converterTempMemory+tempSizeConverter1);
+        converter1.placeInput(uploadCmd, srcp1, lineSize, converterTempMemory, onDevice & 1);
+        converter2.placeInput(uploadCmd, srcp2, lineSize2, converterTempMemory+tempSizeConverter1, onDevice & 2);
         endCmdBuffer(uploadCmd);
         return uploadCmd;
     }
@@ -438,7 +439,7 @@ public:
         auto& cmdBuffs = commandPool->primaryCommandBuffers;
 
         //create bufferToGPU
-        VkCommandBuffer uploadCmd = recordUpload(srcp1, srcp2, lineSize, lineSize2);
+        VkCommandBuffer uploadCmd = recordUpload(srcp1, srcp2, lineSize, lineSize2, 0);
         resetCmdBuffer(cmdBuffs[1]);
         beginCmdBuffer(cmdBuffs[1]);
         placeLoadImageToRing(cmdBuffs[1]);
@@ -449,7 +450,8 @@ public:
         //then we have nothing else to do that wait
         fence->synchronize();
     }
-    double run(const uint8_t *dstp, int64_t dststride, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3]){
+    //onDevice: bit 0, srcp1's planes are device addresses (Converter::placeDeviceInput); bit 1, srcp2's
+    double run(const uint8_t *dstp, int64_t dststride, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3], int onDevice = 0){
         //we need to record buffer 1 and 3, where 1 is putting frame on GPU and 3 is retrieving distmap if wanted
         auto& cmdBuffs = commandPool->primaryCommandBuffers;
         float ppd = model->get_screen_ppd();
@@ -457,7 +459,7 @@ public:
         uint levels = get_frequencies(resize_width, resize_height, ppd).size();
 
         //create bufferToGPU
-        VkCommandBuffer uploadCmd = recordUpload(srcp1, srcp2, lineSize, lineSize2);
+        VkCommandBuffer uploadCmd = recordUpload(srcp1, srcp2, lineSize, lineSize2, onDevice);
         resetCmdBuffer(cmdBuffs[1]);
         beginCmdBuffer(cmdBuffs[1]);
         placeLoadImageToRing(cmdBuffs[1]);

@@ -122,6 +122,17 @@ EXPORTPREPROCESS int Vship_GetDetailedLastError(char* out_message, int len);
 EXPORTPREPROCESS Vship_Exception Vship_PinnedMalloc2(void** ptr, uint64_t size, int gpu_id);
 EXPORTPREPROCESS Vship_Exception Vship_PinnedFree2(void* ptr, int gpu_id);
 
+//Frames another API on the GPU writes into (a video decoder), read by Vship_ComputeHandlerFromDevice without a trip
+//through host memory. Vulkan build on Windows only (Vship_NotSupported elsewhere).
+//GPU memory of size bytes: its device address (*address, what the planes given to Vship_ComputeHandlerFromDevice point
+//into), and an opaque Win32 handle (*handle) of a dedicated allocation of *allocationBytes, for CUDA's
+//cuImportExternalMemory or Vulkan's VkImportMemoryWin32HandleInfoKHR (as memory type *memoryType, on a device whose
+//UUIDs Vship_SharedDeviceInfo gives). The caller closes the handle once it has imported it.
+EXPORTPREPROCESS Vship_Exception Vship_DeviceInputMalloc(uint64_t* address, void** handle, uint64_t* allocationBytes, uint32_t* memoryType, uint64_t size, int gpu_id);
+EXPORTPREPROCESS Vship_Exception Vship_DeviceInputFree(uint64_t address, int gpu_id);
+//The GPU's and driver's UUIDs (VkPhysicalDeviceIDProperties), which a Vulkan device importing that memory must match.
+EXPORTPREPROCESS Vship_Exception Vship_SharedDeviceInfo(uint8_t deviceUuid[16], uint8_t driverUuid[16], int gpu_id);
+
 typedef void* Vship_Handle;
 
 typedef enum{
@@ -198,6 +209,10 @@ typedef struct Vship_ScoreCVVDP{
 
 //score should be a struct like specified before depending on the metric
 EXPORTPREPROCESS Vship_Exception Vship_ComputeHandler(Vship_Handle handler, void* score, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3]);
+//Vship_ComputeHandler where a video's planes may be in GPU memory (Vship_DeviceInputMalloc's, written before this
+//call): onDevice bit 0 when srcp1's are (device addresses cast to pointers), bit 1 when srcp2's are. Such planes need
+//packed lines (lineSize = the plane's width in bytes) and 16-byte aligned addresses. Same scores as from host memory.
+EXPORTPREPROCESS Vship_Exception Vship_ComputeHandlerFromDevice(Vship_Handle handler, void* score, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3], int onDevice);
 
 //in order to retrieve the distortion map, you might want to know its resolution (it varies depending on parameters)
 EXPORTPREPROCESS Vship_Exception Vship_GetDistmapResolution(Vship_Handle handler, int64_t* width, int64_t* height);
