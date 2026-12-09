@@ -1,7 +1,7 @@
 // libjxl's MaltaDiffMap and MaltaDiffMapLF (lib/jxl/butteraugli/butteraugli.cc), bit-identical to libjxl's results. Built
 // twice: with -DFP64=1 for GPUs with 64-bit floats, with -DFP64=0 for the others (see maltaDiff below).
 
-import exactMathModule;
+import "../../util/shaders/exactMathModule";
 
 // A workgroup's 32x32 outputs need the diffs of a 40x40 window: 4 pixels more on each side, the lines' reach.
 static const int MALTA_TILE = 32;

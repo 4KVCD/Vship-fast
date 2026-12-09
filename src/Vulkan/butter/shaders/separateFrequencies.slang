@@ -1,5 +1,5 @@
 import frequencyOpsModule;
-import exactMathModule;
+import "../../util/shaders/exactMathModule";
 
 import xybLowFreqModule;
 

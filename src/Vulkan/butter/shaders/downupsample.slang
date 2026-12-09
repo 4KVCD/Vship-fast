@@ -3,7 +3,7 @@
 // to float, then adds w*small in float without fusing (that code is compiled for the baseline CPU). The host gives
 // that double factor as mixBits; mulDoubleRounded (exactMathModule) computes the product exactly as libjxl does.
 
-import exactMathModule;
+import "../../util/shaders/exactMathModule";
 
 [shader("compute")]
 [numthreads(16, 16, 1)]

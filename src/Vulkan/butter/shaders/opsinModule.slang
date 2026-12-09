@@ -2,7 +2,7 @@ module opsinModule;
 
 // Butteraugli's opsin dynamics (libjxl's OpsinDynamicsImage), from the image and its blur (sigma 1.2)
 
-import exactMathModule;
+import "../../util/shaders/exactMathModule";
 
 // libjxl's FastLog2f (base/fast_math-inl.h): x's exponent and mantissa split around 2/3 with integer operations,
 // then a 2,2 rational polynomial of the mantissa - 1 in Horner form (fused multiply-adds), divided, plus the

@@ -3,7 +3,7 @@
 // left product when both sides of an addition are products): those are the fma() calls below. Every other
 // operation is rounded on its own, and square roots are correctly rounded like the CPU's.
 
-import exactMathModule;
+import "../../util/shaders/exactMathModule";
 
 // libjxl's CombineChannelsForMasking then DiffPrecompute (mul 6.19424080439, bias 12.61050594197), with a, b and c
 // its muls 2.5, 0.4 and 0.4

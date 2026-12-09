@@ -6,7 +6,10 @@
 // column (blurColumnsAndScore), zero outside the image. Both passes run libjxl's arithmetic in the same order (the
 // rows in libjxl's blocks of 4 outputs) so that they round like libjxl's. blurColumnsAndScore uses each blurred
 // pixel right away for the SSIM and edge difference maps and sums them, and the scores are finished on the CPU.
-//
+
+// divide(), and opaque(), through which a product is rounded before it is added, as libjxl rounds it
+import "../../util/shaders/exactMathModule";
+
 // The coefficient buffer holds mul_in, mul_prev and mul_prev2 (3 terms of 4 lanes each), then n2 and d1 (3 terms
 // each), from the offsets below (GaussianHandle in gaussianblur.hpp writes them there).
 static const int MUL_IN = 0;
@@ -22,27 +25,13 @@ static const int THREADS = 64;
 static const int SUMS_PER_WORKGROUP = 6;
 static const float kC2 = 0.0009f;
 
-// Returns x. Its bits go through an OR with a zero only known at run time, so the compiler cannot fuse the
-// multiplication that produced x into an addition: libjxl rounds these products before adding them.
-float unfused(float x, uint zero){
-    return asfloat(asuint(x) | zero);
-}
-
 // The value of signal s for the pixel values a (img1) and b (img2).
 float signal(int s, float a, float b, uint zero){
-    if (s == 0) return unfused(a*a, zero);
-    if (s == 1) return unfused(b*b, zero);
-    if (s == 2) return unfused(a*b, zero);
+    if (s == 0) return opaque(a*a, zero);
+    if (s == 1) return opaque(b*b, zero);
+    if (s == 2) return opaque(a*b, zero);
     if (s == 3) return a;
     return b;
-}
-
-// a/b correctly rounded, like the CPU's division; Vulkan allows the GPU's own division to be 2.5 ulp off.
-float divide(float a, float b){
-    const float r = 1.0f/b;
-    const float q = a*r;
-    const float e = fma(-q, b, a);
-    return fma(e, r, q);
 }
 
 // A dispatch scores the planes firstPlane .. firstPlane + planes - 1 (blockIdx.y) of the scales firstScale ..
@@ -360,14 +349,14 @@ void blurColumnsAndScore(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV
                 const float mu2 = blurredChunk[4][index];
 
                 // SSIMMap
-                const float mu11 = unfused(mu1*mu1, zero);
-                const float mu22 = unfused(mu2*mu2, zero);
-                const float mu12 = unfused(mu1*mu2, zero);
+                const float mu11 = opaque(mu1*mu1, zero);
+                const float mu22 = opaque(mu2*mu2, zero);
+                const float mu12 = opaque(mu1*mu2, zero);
                 const float muDiff = mu1 - mu2;
-                const float num_m = 1.0f - unfused(muDiff*muDiff, zero);
+                const float num_m = 1.0f - opaque(muDiff*muDiff, zero);
                 const float num_s = 2.0f*(blurredChunk[2][index] - mu12) + kC2;
                 const float denom_s = ((blurredChunk[0][index] - mu11) + (blurredChunk[1][index] - mu22)) + kC2;
-                const float ssim = max(1.0f - divide(unfused(num_m*num_s, zero), denom_s), 0.0f);
+                const float ssim = max(1.0f - divide(opaque(num_m*num_s, zero), denom_s), 0.0f);
 
                 // EdgeDiffMap: (1 + |img2 - mu2|)/(1 + |img1 - mu1|) - 1, written as a difference over 1 + |img1 - mu1|
                 // so that float keeps the precision libjxl gets from double.

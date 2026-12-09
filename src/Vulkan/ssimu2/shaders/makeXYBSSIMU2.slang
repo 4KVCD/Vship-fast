@@ -3,11 +3,8 @@ module makeXYBSSIMU2;
 // Linear RGB to SSIMULACRA2's positive XYB, with the constants and the arithmetic of libjxl (LinearRGBToXYB in
 // lib/jxl/enc_xyb.cc for an intensity target of 255, MakePositiveXYB in tools/ssimulacra2.cc), fma included.
 
-// Returns x. Its bits go through an OR with a zero only known at run time, so the compiler cannot fuse the
-// multiplication that produced x into an addition: libjxl rounds these products before adding them.
-float unfusedProduct(float x, uint zero){
-    return asfloat(asuint(x) | zero);
-}
+// opaque(), through which a product is rounded before it is added, as libjxl rounds it
+import "../../util/shaders/exactMathModule";
 
 float3 opsin_absorbance(float3 a){
     // libjxl's kOpsinAbsorbanceMatrix (the rows sum to 1 in float) and kOpsinAbsorbanceBias
@@ -53,7 +50,7 @@ float3 linear_rgb_to_xyb(float3 a){
 
 float3 make_positive_xyb(float3 a, uint zero) {
     a.z = (a.z - a.y) + 0.55f;
-    a.x = unfusedProduct(a.x*14.0f, zero) + 0.42f;
+    a.x = opaque(a.x*14.0f, zero) + 0.42f;
     a.y += 0.01f;
     return a;
 }

@@ -7,7 +7,7 @@
 // color[0] * mask + color[1] * mask + color[2] * mask, whose first sum fuses its left product. Those are the fma()
 // calls below; every other operation is rounded on its own.
 
-import exactMathModule;
+import "../../util/shaders/exactMathModule";
 
 // libjxl's kGlobalScale, 1 / (17.83f * 0.79079917404f), stored as a float
 static const float kGlobalScale = 0.07092224061489105f;

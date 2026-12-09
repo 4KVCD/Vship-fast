@@ -33,7 +33,7 @@
 // - POST_SUBTRACT_AMPLIFY_RANGE: second = src - b and dst = AmplifyRangeAroundZero(b, w).
 
 import opsinModule;
-import exactMathModule;
+import "../../util/shaders/exactMathModule";
 import frequencyOpsModule;
 
 #define CONCAT2(a, b) a##b
