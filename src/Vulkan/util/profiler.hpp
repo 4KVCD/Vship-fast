@@ -151,13 +151,26 @@ struct Profiler {
         if (lastTick > firstTick) timeline.gpuSpan.push_back((double)(lastTick - firstTick)*nsPerTick);
         pending.erase(it);
     }
+    // The buffers' command pool is being destroyed: their query pools go too, and they leave the submissions not
+    // waited on (a handler freed after a failed frame).
+    void freed(const std::vector<VkCommandBuffer>& cmdbuffs){
+        std::lock_guard<std::mutex> guard(lock);
+        for (VkCommandBuffer cmdbuff : cmdbuffs){
+            auto it = recordings.find(cmdbuff);
+            if (it == recordings.end()) continue;
+            if (it->second.pool != VK_NULL_HANDLE) vkDestroyQueryPool(device, it->second.pool, nullptr);
+            recordings.erase(it);
+            for (auto& [fence, submitted] : pending) submitted.erase(std::remove(submitted.begin(), submitted.end(), cmdbuff), submitted.end());
+        }
+    }
     ~Profiler(){
         std::vector<std::pair<std::string, Total>> sorted(totals.begin(), totals.end());
         std::sort(sorted.begin(), sorted.end(), [](auto& a, auto& b){ return a.second.ns > b.second.ns; });
         double all = 0;
         for (auto& [n, t] : sorted) all += t.ns;
         fprintf(stderr, "vship profile: %.3f ms of GPU time in kernels\n", all*1e-6);
-        for (auto& [n, t] : sorted)
+        //the shares of all, which is 0 when no kernel was timed
+        if (all > 0) for (auto& [n, t] : sorted)
             fprintf(stderr, "  %6.2f%%  %10.3f ms  %8llu calls  %9.2f us/call  %s\n", 100.0*t.ns/all, t.ns*1e-6, (unsigned long long)t.calls, t.ns*1e-3/t.calls, n.c_str());
         if (timeline.wait.empty()) return;
         fprintf(stderr, "vship timeline: %zu submissions, median %.3f ms host before one, %.3f ms waited on, %.3f ms GPU span\n",
@@ -176,6 +189,7 @@ inline Profiler profiler;
 #define VSHIP_PROFILE_AFTER_KERNEL(cmdbuff, pipeline) vshipProfile::profiler.afterKernel(cmdbuff, pipeline)
 #define VSHIP_PROFILE_SUBMITTED(cmdbuffs, count, fence) vshipProfile::profiler.submitted(cmdbuffs, count, fence)
 #define VSHIP_PROFILE_COMPLETED(fence) vshipProfile::profiler.completed(fence)
+#define VSHIP_PROFILE_FREED(cmdbuffs) vshipProfile::profiler.freed(cmdbuffs)
 
 #else
 
@@ -186,5 +200,6 @@ inline Profiler profiler;
 #define VSHIP_PROFILE_AFTER_KERNEL(cmdbuff, pipeline)
 #define VSHIP_PROFILE_SUBMITTED(cmdbuffs, count, fence)
 #define VSHIP_PROFILE_COMPLETED(fence)
+#define VSHIP_PROFILE_FREED(cmdbuffs)
 
 #endif

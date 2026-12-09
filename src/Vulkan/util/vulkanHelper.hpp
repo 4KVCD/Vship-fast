@@ -386,6 +386,7 @@ public:
         }
     }
     ~VkCommandPoolManager(){
+        VSHIP_PROFILE_FREED(primaryCommandBuffers);
         vkDestroyCommandPool(device, commandPool, nullptr);
     }
 };
