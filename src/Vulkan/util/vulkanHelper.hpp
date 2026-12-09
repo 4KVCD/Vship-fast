@@ -737,7 +737,8 @@ public:
     //queue locks held so that no new work is submitted meanwhile. A handler being destroyed on MoltenVK therefore
     //waits, for each of its buffers, for the frames that other threads have in flight on the shared queue, and their
     //next submissions wait for it. Buffers are only freed when a handler or a lazily grown buffer goes, never per
-    //frame, so the frame loop never waits here.
+    //frame, so the frame loop never waits here. A failed wait (a lost device) throws, the buffer left as it is: work
+    //that may still use it is not known to be done.
     void destroyBuffer(VkBuffer buffer, VmaAllocation allocation){
         if (!isMoltenVK){
             vkDestroyBuffer(device, buffer, NULL);
@@ -747,8 +748,12 @@ public:
         std::lock_guard<std::mutex> computeGuard(queueLock);
         std::unique_lock<std::mutex> uploadGuard(uploadQueueLock, std::defer_lock);
         if (transferFamily.has_value()) uploadGuard.lock();
-        vkQueueWaitIdle(queue);
-        if (transferFamily.has_value()) vkQueueWaitIdle(uploadQueue);
+        const VkResult computeIdle = vkQueueWaitIdle(queue);
+        if (computeIdle != VK_SUCCESS) THROW_ERROR("Error " + std::to_string(computeIdle) + " while waiting for the queue before freeing a buffer");
+        if (transferFamily.has_value()){
+            const VkResult uploadIdle = vkQueueWaitIdle(uploadQueue);
+            if (uploadIdle != VK_SUCCESS) THROW_ERROR("Error " + std::to_string(uploadIdle) + " while waiting for the upload queue before freeing a buffer");
+        }
         vkDestroyBuffer(device, buffer, NULL);
         vmaFreeMemory(vmaAllocator, allocation);
     }
