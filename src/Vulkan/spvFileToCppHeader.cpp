@@ -6,6 +6,7 @@
 #include <cstring>
 #include <unordered_set>
 #include <vector>
+#include "util/spirvOps.hpp"
 
 //this file embed all spv files in a directory to a unique .hpp file with the given structure:
 //#pragma once
@@ -27,50 +28,36 @@
 
 namespace {
 
-constexpr uint32_t spirvMagic = 0x07230203;
-constexpr uint32_t opDecorate = 71;
-constexpr uint32_t decorationNoContraction = 42;
+using namespace spirv;
 
 //the operations a compiler could combine with another into one with a single rounding
 const std::unordered_set<uint32_t> contractibleOps = {
-    129, //OpFAdd
-    131, //OpFSub
-    133, //OpFMul
-    136, //OpFDiv
-    142, //OpVectorTimesScalar
-    143, //OpMatrixTimesScalar
-    144, //OpVectorTimesMatrix
-    145, //OpMatrixTimesVector
-    146, //OpMatrixTimesMatrix
-    147, //OpOuterProduct
-    148, //OpDot
+    opFAdd, opFSub, opFMul, opFDiv, opVectorTimesScalar, opMatrixTimesScalar, opVectorTimesMatrix,
+    opMatrixTimesVector, opMatrixTimesMatrix, opOuterProduct, opDot,
 };
 
 //the instructions of a module that come before its annotations end (capabilities to decorations); the decorations
 //are inserted before the first instruction that is none of these
 const std::unordered_set<uint32_t> headerOps = {
-    17, 10, 11, 14, 15, 16, 331, //OpCapability, OpExtension, OpExtInstImport, OpMemoryModel, OpEntryPoint, OpExecutionMode(Id)
-    7, 2, 3, 4, 5, 6, 330,       //OpString, OpSourceContinued, OpSource, OpSourceExtension, OpName, OpMemberName, OpModuleProcessed
-    71, 72, 73, 74, 75, 332, 5632, 5633, //OpDecorate, OpMemberDecorate, decoration groups, OpDecorateId, OpDecorateString, OpMemberDecorateString
-    8, 317,                      //OpLine, OpNoLine
+    opCapability, opExtension, opExtInstImport, opMemoryModel, opEntryPoint, opExecutionMode, opExecutionModeId,
+    opString, opSourceContinued, opSource, opSourceExtension, opName, opMemberName, opModuleProcessed,
+    opDecorate, opMemberDecorate, opDecorationGroup, opGroupDecorate, opGroupMemberDecorate, opDecorateId,
+    opDecorateString, opMemberDecorateString,
+    opLine, opNoLine,
 };
 
 //Adds NoContraction to the result of every contractible operation of the module in words (see above).
 bool addNoContraction(std::vector<uint32_t>& words){
-    if (words.size() < 5 || words[0] != spirvMagic) return false;
+    if (words.size() < headerWords || words[0] != magic) return false;
     std::unordered_set<uint32_t> decorated; //results that already have it
     std::vector<uint32_t> results;
     size_t insertAt = 0;
-    for (size_t i = 5; i < words.size();){
-        const uint32_t wordCount = words[i] >> 16;
-        const uint32_t opcode = words[i] & 0xffff;
-        if (wordCount == 0 || i + wordCount > words.size()) return false;
+    const bool valid = forEachInstruction(words.data(), words.size(), [&](size_t i, uint32_t opcode, uint32_t wordCount){
         if (insertAt == 0 && headerOps.count(opcode) == 0) insertAt = i;
         if (opcode == opDecorate && wordCount >= 3 && words[i+2] == decorationNoContraction) decorated.insert(words[i+1]);
         if (contractibleOps.count(opcode) != 0 && wordCount >= 3) results.push_back(words[i+2]); //result type, result id, operands
-        i += wordCount;
-    }
-    if (insertAt == 0) return false;
+    });
+    if (!valid || insertAt == 0) return false;
     std::vector<uint32_t> decorations;
     for (uint32_t id : results){
         if (decorated.count(id) != 0) continue;

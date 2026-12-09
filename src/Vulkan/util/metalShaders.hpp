@@ -6,6 +6,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "spirvOps.hpp"
 
 //The shaders as MoltenVK (Vulkan on Metal, Apple's GPUs) runs them, made from the embedded ones when they are loaded.
 //
@@ -41,19 +42,10 @@ inline bool keepsFastMath(const std::string& shaderName){
 
 namespace detail {
 
-constexpr uint32_t opExtension = 10, opExtInstImport = 11, opExtInst = 12, opMemoryModel = 14, opEntryPoint = 15,
-    opExecutionMode = 16, opCapability = 17, opTypeInt = 21, opTypeFloat = 22, opTypeVector = 23, opTypeStruct = 30,
-    opTypePointer = 32, opConstant = 43, opFunction = 54, opFunctionParameter = 55, opLabel = 248, opVariable = 59,
-    opLoad = 61, opAccessChain = 65, opInBoundsAccessChain = 66, opDecorate = 71, opMemberDecorate = 72,
-    opCompositeConstruct = 80, opFMul = 133, opVectorTimesScalar = 142, opMatrixTimesScalar = 143,
-    opVectorTimesMatrix = 144, opMatrixTimesVector = 145, opMatrixTimesMatrix = 146, opDot = 148,
-    opExecutionModeId = 331, opDecorateId = 332, opDecorateString = 5632, opMemberDecorateString = 5633;
-constexpr uint32_t decorationNoContraction = 42, decorationOffset = 35, storagePushConstant = 9, glslFma = 50,
-    capabilitySignedZeroInfNanPreserve = 4466, executionModeSignedZeroInfNanPreserve = 4461;
-
+using namespace spirv;
 using Instruction = std::vector<uint32_t>;
 
-inline uint32_t opcode(const Instruction& i){ return i[0] & 0xffff; }
+inline uint32_t opcode(const Instruction& i){ return opcodeOf(i[0]); }
 
 inline Instruction make(uint32_t op, std::vector<uint32_t> operands){
     operands.insert(operands.begin(), (uint32_t)(operands.size() + 1) << 16 | op);
@@ -71,142 +63,162 @@ inline std::string wordsString(const uint32_t* words, size_t count){
     return s.substr(0, s.find('\0'));
 }
 
-}
-
-//The MoltenVK version of an embedded shader (see above). The input is valid SPIR-V from slangc: one push-constant
-//block per entry point, every function an entry point (slangc inlines the others).
-inline std::vector<char> rewrite(const std::vector<char>& embedded, bool fastMath){
-    using namespace detail;
-    const uint32_t* words = (const uint32_t*)embedded.data();
-    const size_t wordCount = embedded.size()/4;
-    uint32_t bound = words[3];
-    auto newId = [&]{ return bound++; };
-
-    std::vector<Instruction> module;
-    for (size_t i = 5; i < wordCount; i += words[i] >> 16) module.emplace_back(words + i, words + i + (words[i] >> 16));
+//The module's instructions after its header, without the NoContraction decorations (MoltenVK's shaders have none);
+//false if an instruction is malformed
+inline bool parseModule(const uint32_t* words, size_t wordCount, std::vector<Instruction>& module){
+    const bool valid = forEachInstruction(words, wordCount, [&](size_t at, uint32_t, uint32_t count){
+        module.emplace_back(words + at, words + at + count);
+    });
     module.erase(std::remove_if(module.begin(), module.end(), [](const Instruction& i){
         return opcode(i) == opDecorate && i.size() >= 3 && i[2] == decorationNoContraction;
     }), module.end());
+    return valid;
+}
 
-    //the types and variables involved
+//The types and variables of a module that the rewrite involves (0 where the module declares none)
+struct ModuleTypes{
     uint32_t float32 = 0, int32 = 0, glsl = 0, pushFloatPointer = 0;
     std::unordered_map<uint32_t, uint32_t> floatVectorSize; //vector type -> component count
-    std::unordered_map<uint32_t, uint32_t> pointee;         //pointer type -> pointed type
     std::unordered_map<uint32_t, uint32_t> pushBlock;       //push-constant variable -> its struct type
+    //a float vector type's component count, 0 for another type
+    uint32_t vectorSize(uint32_t type) const {
+        const auto found = floatVectorSize.find(type);
+        return (found == floatVectorSize.end()) ? 0 : found->second;
+    }
+};
+
+inline ModuleTypes findTypes(const std::vector<Instruction>& module){
+    ModuleTypes types;
+    std::unordered_map<uint32_t, uint32_t> pointee; //pointer type -> pointed type
     for (const Instruction& i : module){
-        if (opcode(i) == opTypeFloat && i[2] == 32) float32 = i[1];
-        if (opcode(i) == opTypeInt && i[2] == 32 && i[3] == 1) int32 = i[1];
-        if (opcode(i) == opExtInstImport && wordsString(&i[2], i.size() - 2) == "GLSL.std.450") glsl = i[1];
+        if (opcode(i) == opTypeFloat && i[2] == 32) types.float32 = i[1];
+        if (opcode(i) == opTypeInt && i[2] == 32 && i[3] == 1) types.int32 = i[1];
+        if (opcode(i) == opExtInstImport && wordsString(&i[2], i.size() - 2) == "GLSL.std.450") types.glsl = i[1];
         if (opcode(i) == opTypePointer) pointee[i[1]] = i[3];
-        if (opcode(i) == opTypePointer && i[2] == storagePushConstant && i[3] == float32 && float32 != 0) pushFloatPointer = i[1];
-        if (opcode(i) == opVariable && i[3] == storagePushConstant) pushBlock[i[2]] = pointee[i[1]];
+        if (opcode(i) == opTypePointer && i[2] == storagePushConstant && i[3] == types.float32 && types.float32 != 0) types.pushFloatPointer = i[1];
+        if (opcode(i) == opVariable && i[3] == storagePushConstant) types.pushBlock[i[2]] = pointee[i[1]];
     }
-    for (const Instruction& i : module) if (opcode(i) == opTypeVector && i[2] == float32) floatVectorSize[i[1]] = i[3];
-    if (float32 == 0 || pushBlock.empty()) return embedded;
+    for (const Instruction& i : module) if (opcode(i) == opTypeVector && i[2] == types.float32) types.floatVectorSize[i[1]] = i[3];
+    return types;
+}
 
+//What the rewrite adds to each section of the module, and the ids it takes from the module's bound
+struct Additions{
+    uint32_t bound = 0;
     std::vector<Instruction> imports, annotations, globals, capabilities, extensions, modes;
-    if (glsl == 0){
-        glsl = newId();
-        std::vector<uint32_t> operands = {glsl};
-        for (uint32_t w : stringWords("GLSL.std.450")) operands.push_back(w);
-        imports.push_back(make(opExtInstImport, operands));
-    }
-    if (int32 == 0){ int32 = newId(); globals.push_back(make(opTypeInt, {int32, 32, 1})); }
-    if (pushFloatPointer == 0){
-        pushFloatPointer = newId();
-        globals.push_back(make(opTypePointer, {pushFloatPointer, storagePushConstant, float32}));
-    }
+    uint32_t newId(){ return bound++; }
+};
 
-    //z, a float member at negativeZeroOffset appended to every push-constant block
-    std::unordered_map<uint32_t, uint32_t> zMemberIndex; //struct type -> constant id of z's member index
-    for (Instruction& i : module){
+//Declares what the rewrite uses and the module may lack: GLSL.std.450 (for fma), a 32-bit int (for z's member
+//index) and a pointer to a push-constant float (for z's address)
+inline void declareMissingTypes(ModuleTypes& types, Additions& add){
+    if (types.glsl == 0){
+        types.glsl = add.newId();
+        std::vector<uint32_t> operands = {types.glsl};
+        for (uint32_t w : stringWords("GLSL.std.450")) operands.push_back(w);
+        add.imports.push_back(make(opExtInstImport, operands));
+    }
+    if (types.int32 == 0){ types.int32 = add.newId(); add.globals.push_back(make(opTypeInt, {types.int32, 32, 1})); }
+    if (types.pushFloatPointer == 0){
+        types.pushFloatPointer = add.newId();
+        add.globals.push_back(make(opTypePointer, {types.pushFloatPointer, storagePushConstant, types.float32}));
+    }
+}
+
+//Appends z, a float member at negativeZeroOffset, to every push-constant block of module, into zMemberIndex (struct
+//type -> constant id of z's member index). False when a block comes before the float type z needs.
+inline bool appendZMember(std::vector<Instruction>& module, const ModuleTypes& types, Additions& add, std::unordered_map<uint32_t, uint32_t>& zMemberIndex){
+    size_t floatAt = 0;
+    for (size_t j = 0; j < module.size(); j++){
+        if (opcode(module[j]) == opTypeFloat && module[j][1] == types.float32) floatAt = j;
+    }
+    for (size_t j = 0; j < module.size(); j++){
+        Instruction& i = module[j];
         if (opcode(i) != opTypeStruct || zMemberIndex.count(i[1])) continue;
         bool isPushBlock = false;
-        for (auto& [variable, block] : pushBlock) isPushBlock |= block == i[1];
+        for (auto& [variable, block] : types.pushBlock) isPushBlock |= block == i[1];
         if (!isPushBlock) continue;
         //z's type must be declared before the block it is added to
-        size_t floatAt = 0, blockAt = 0;
-        for (size_t j = 0; j < module.size(); j++){
-            if (module[j].size() > 1 && module[j][1] == float32 && opcode(module[j]) == opTypeFloat) floatAt = j;
-            if (&module[j] == &i) blockAt = j;
-        }
-        if (floatAt > blockAt) return embedded;
+        if (floatAt > j) return false;
         const uint32_t member = (uint32_t)i.size() - 2;
-        i.push_back(float32);
+        i.push_back(types.float32);
         i[0] = (uint32_t)i.size() << 16 | opTypeStruct;
-        annotations.push_back(make(opMemberDecorate, {i[1], member, decorationOffset, negativeZeroOffset}));
-        const uint32_t index = newId();
-        globals.push_back(make(opConstant, {int32, index, member}));
+        add.annotations.push_back(make(opMemberDecorate, {i[1], member, decorationOffset, negativeZeroOffset}));
+        const uint32_t index = add.newId();
+        add.globals.push_back(make(opConstant, {types.int32, index, member}));
         zMemberIndex[i[1]] = index;
     }
+    return true;
+}
 
-    //the functions: z loaded first, then every float product turned into fma(a, b, z)
-    size_t firstFunction = 0;
-    while (firstFunction < module.size() && opcode(module[firstFunction]) != opFunction) firstFunction++;
-    std::vector<Instruction> functions;
-    for (size_t f = firstFunction; f < module.size();){
-        size_t end = f + 1;
-        while (end < module.size() && opcode(module[end]) != opFunction) end++;
-        //this function's push-constant block: the one it reads, any if it reads none (it then only needs z)
-        uint32_t block = pushBlock.begin()->first;
-        for (size_t k = f; k < end; k++){
-            const Instruction& i = module[k];
-            if ((opcode(i) == opAccessChain || opcode(i) == opInBoundsAccessChain) && pushBlock.count(i[3])) { block = i[3]; break; }
-        }
-        size_t start = f + 1;
-        while (opcode(module[start]) == opFunctionParameter) start++;
-        start++; //OpLabel
-        while (opcode(module[start]) == opVariable) start++;
-        const uint32_t zPointer = newId(), z = newId();
-        std::vector<Instruction> prologue = {
-            make(opAccessChain, {pushFloatPointer, zPointer, block, zMemberIndex[pushBlock[block]]}),
-            make(opLoad, {float32, z, zPointer}),
-        };
-        std::unordered_map<uint32_t, uint32_t> zOfType = {{float32, z}};
-        auto zFor = [&](uint32_t type){
-            if (!zOfType.count(type)){
-                const uint32_t splat = newId();
-                prologue.push_back(make(opCompositeConstruct, std::vector<uint32_t>{type, splat}));
-                for (uint32_t c = 0; c < floatVectorSize[type]; c++) prologue.back().push_back(z);
-                prologue.back()[0] = (uint32_t)prologue.back().size() << 16 | opCompositeConstruct;
-                zOfType[type] = splat;
-            }
-            return zOfType[type];
-        };
-        std::vector<Instruction> body;
-        for (size_t k = f; k < end; k++){
-            const Instruction& i = module[k];
-            const bool isFloat = i.size() > 1 && (i[1] == float32 || floatVectorSize.count(i[1]));
-            if (opcode(i) == opFMul && isFloat){
-                body.push_back(make(opExtInst, {i[1], i[2], glsl, glslFma, i[3], i[4], zFor(i[1])}));
-            } else if (opcode(i) == opVectorTimesScalar && isFloat){
-                const uint32_t splat = newId();
-                Instruction construct = make(opCompositeConstruct, {i[1], splat});
-                for (uint32_t c = 0; c < floatVectorSize[i[1]]; c++) construct.push_back(i[4]);
-                construct[0] = (uint32_t)construct.size() << 16 | opCompositeConstruct;
-                body.push_back(construct);
-                body.push_back(make(opExtInst, {i[1], i[2], glsl, glslFma, i[3], splat, zFor(i[1])}));
-            } else {
-                //products of matrices and dot products would need expanding; our shaders have none
-                if (isFloat && (opcode(i) == opMatrixTimesScalar || opcode(i) == opVectorTimesMatrix ||
-                    opcode(i) == opMatrixTimesVector || opcode(i) == opMatrixTimesMatrix || opcode(i) == opDot)) return embedded;
-                body.push_back(i);
-            }
-        }
-        body.insert(body.begin() + (start - f), prologue.begin(), prologue.end());
-        functions.insert(functions.end(), body.begin(), body.end());
-        f = end;
+//The function module[f .. end-1] with z loaded first and every float product turned into fma(a, b, z), appended to
+//functions; false for a product the rewrite cannot express (products of matrices and dot products would need
+//expanding; our shaders have none)
+inline bool rewriteFunction(const std::vector<Instruction>& module, size_t f, size_t end, const ModuleTypes& types, std::unordered_map<uint32_t, uint32_t>& zMemberIndex, Additions& add, std::vector<Instruction>& functions){
+    //this function's push-constant block: the one it reads, any if it reads none (it then only needs z)
+    uint32_t block = types.pushBlock.begin()->first;
+    for (size_t k = f; k < end; k++){
+        const Instruction& i = module[k];
+        if ((opcode(i) == opAccessChain || opcode(i) == opInBoundsAccessChain) && types.pushBlock.count(i[3])) { block = i[3]; break; }
     }
-
-    if (!fastMath){
-        capabilities.push_back(make(opCapability, {capabilitySignedZeroInfNanPreserve}));
-        extensions.push_back(make(opExtension, stringWords("SPV_KHR_float_controls")));
-        for (const Instruction& i : module)
-            if (opcode(i) == opEntryPoint) modes.push_back(make(opExecutionMode, {i[2], executionModeSignedZeroInfNanPreserve, 32}));
+    //z goes after the parameters, the label and the local variables
+    size_t start = f + 1;
+    while (opcode(module[start]) == opFunctionParameter) start++;
+    start++; //OpLabel
+    while (opcode(module[start]) == opVariable) start++;
+    const uint32_t zPointer = add.newId(), z = add.newId();
+    std::vector<Instruction> prologue = {
+        make(opAccessChain, {types.pushFloatPointer, zPointer, block, zMemberIndex[types.pushBlock.at(block)]}),
+        make(opLoad, {types.float32, z, zPointer}),
+    };
+    //z, splat to a vector type where a product is of vectors
+    std::unordered_map<uint32_t, uint32_t> zOfType = {{types.float32, z}};
+    auto zFor = [&](uint32_t type){
+        if (!zOfType.count(type)){
+            const uint32_t splat = add.newId();
+            prologue.push_back(make(opCompositeConstruct, std::vector<uint32_t>{type, splat}));
+            for (uint32_t c = 0; c < types.vectorSize(type); c++) prologue.back().push_back(z);
+            prologue.back()[0] = (uint32_t)prologue.back().size() << 16 | opCompositeConstruct;
+            zOfType[type] = splat;
+        }
+        return zOfType[type];
+    };
+    std::vector<Instruction> body;
+    for (size_t k = f; k < end; k++){
+        const Instruction& i = module[k];
+        const bool isFloat = i.size() > 1 && (i[1] == types.float32 || types.floatVectorSize.count(i[1]));
+        if (opcode(i) == opFMul && isFloat){
+            body.push_back(make(opExtInst, {i[1], i[2], types.glsl, glslFma, i[3], i[4], zFor(i[1])}));
+        } else if (opcode(i) == opVectorTimesScalar && isFloat){
+            const uint32_t splat = add.newId();
+            Instruction construct = make(opCompositeConstruct, {i[1], splat});
+            for (uint32_t c = 0; c < types.vectorSize(i[1]); c++) construct.push_back(i[4]);
+            construct[0] = (uint32_t)construct.size() << 16 | opCompositeConstruct;
+            body.push_back(construct);
+            body.push_back(make(opExtInst, {i[1], i[2], types.glsl, glslFma, i[3], splat, zFor(i[1])}));
+        } else {
+            if (isFloat && (opcode(i) == opMatrixTimesScalar || opcode(i) == opVectorTimesMatrix ||
+                opcode(i) == opMatrixTimesVector || opcode(i) == opMatrixTimesMatrix || opcode(i) == opDot)) return false;
+            body.push_back(i);
+        }
     }
+    body.insert(body.begin() + (start - f), prologue.begin(), prologue.end());
+    functions.insert(functions.end(), body.begin(), body.end());
+    return true;
+}
 
-    //reassembled in SPIR-V's section order
-    std::vector<uint32_t> out(words, words + 5);
+//Metal's safe math for every kernel of the module: SignedZeroInfNanPreserve on each entry point
+inline void addFloatControls(const std::vector<Instruction>& module, Additions& add){
+    add.capabilities.push_back(make(opCapability, {capabilitySignedZeroInfNanPreserve}));
+    add.extensions.push_back(make(opExtension, stringWords("SPV_KHR_float_controls")));
+    for (const Instruction& i : module)
+        if (opcode(i) == opEntryPoint) add.modes.push_back(make(opExecutionMode, {i[2], executionModeSignedZeroInfNanPreserve, 32}));
+}
+
+//The module with the additions, in SPIR-V's section order, after header (whose id bound becomes add.bound);
+//module[firstFunction ..] is replaced by functions
+inline std::vector<char> reassemble(const uint32_t* header, const std::vector<Instruction>& module, size_t firstFunction, const Additions& add, const std::vector<Instruction>& functions){
+    std::vector<uint32_t> out(header, header + headerWords);
     auto emit = [&](const std::vector<Instruction>& list){ for (const Instruction& i : list) out.insert(out.end(), i.begin(), i.end()); };
     auto inSection = [&](uint32_t op, std::initializer_list<uint32_t> ops){ for (uint32_t o : ops) if (o == op) return true; return false; };
     size_t k = 0;
@@ -214,26 +226,59 @@ inline std::vector<char> rewrite(const std::vector<char>& embedded, bool fastMat
         while (k < firstFunction && inSection(opcode(module[k]), ops)) emit({module[k++]});
     };
     emitWhile({opCapability});
-    emit(capabilities);
+    emit(add.capabilities);
     emitWhile({opExtension});
-    emit(extensions);
+    emit(add.extensions);
     emitWhile({opExtInstImport});
-    emit(imports);
+    emit(add.imports);
     emitWhile({opMemoryModel, opEntryPoint, opExecutionMode, opExecutionModeId});
-    emit(modes);
+    emit(add.modes);
     //debug instructions and annotations, then the types, constants and global variables
     size_t lastAnnotation = k;
     for (size_t j = k; j < firstFunction; j++) if (inSection(opcode(module[j]), {opDecorate, opMemberDecorate, opDecorateId, opDecorateString, opMemberDecorateString})) lastAnnotation = j + 1;
     for (; k < lastAnnotation; k++) emit({module[k]});
-    emit(annotations);
+    emit(add.annotations);
     for (; k < firstFunction; k++) emit({module[k]});
-    emit(globals);
+    emit(add.globals);
     emit(functions);
-    out[3] = bound;
+    out[3] = add.bound;
 
     std::vector<char> result(out.size()*4);
     std::memcpy(result.data(), out.data(), result.size());
     return result;
+}
+
+}
+
+//The MoltenVK version of an embedded shader (see above). The input is valid SPIR-V from slangc: one push-constant
+//block per entry point, every function an entry point (slangc inlines the others). A module the rewrite cannot
+//handle is returned as it is.
+inline std::vector<char> rewrite(const std::vector<char>& embedded, bool fastMath){
+    using namespace detail;
+    const uint32_t* words = (const uint32_t*)embedded.data();
+    std::vector<Instruction> module;
+    if (!parseModule(words, embedded.size()/4, module)) return embedded;
+    ModuleTypes types = findTypes(module);
+    if (types.float32 == 0 || types.pushBlock.empty()) return embedded;
+
+    Additions add;
+    add.bound = words[3];
+    declareMissingTypes(types, add);
+    std::unordered_map<uint32_t, uint32_t> zMemberIndex;
+    if (!appendZMember(module, types, add, zMemberIndex)) return embedded;
+
+    size_t firstFunction = 0;
+    while (firstFunction < module.size() && opcode(module[firstFunction]) != opFunction) firstFunction++;
+    std::vector<Instruction> functions;
+    for (size_t f = firstFunction; f < module.size();){
+        size_t end = f + 1;
+        while (end < module.size() && opcode(module[end]) != opFunction) end++;
+        if (!rewriteFunction(module, f, end, types, zMemberIndex, add, functions)) return embedded;
+        f = end;
+    }
+
+    if (!fastMath) addFloatControls(module, add);
+    return reassemble(words, module, firstFunction, add, functions);
 }
 
 }
