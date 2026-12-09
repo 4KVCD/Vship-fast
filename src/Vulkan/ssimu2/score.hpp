@@ -115,7 +115,12 @@ const double weights[108] = {
 
 constexpr int scoreThreads = 64; //THREADS in shaders/scoreSSIMU2.slang: the columns of one workgroup
 constexpr int scoreRowGroup = 16; //ROW_GROUP in shaders/scoreSSIMU2.slang: the rows of one workgroup of blurRows
-constexpr int sumsPerWorkgroup = 6;
+constexpr int sumsPerWorkgroup = 6; //the sums a blurColumnsAndScore workgroup writes per plane: 3 maps, as is and to the 4th power
+constexpr int scoreSignals = 5; //SIGNALS in shaders/scoreSSIMU2.slang: img1*img1, img2*img2, img1*img2, img1, img2
+//final_score's measures: for each plane, scale, norm (1 and 4) and map (ssim, artifact, detail lost)
+constexpr int measuresPerScale = 6;
+constexpr int measuresPerPlane = 6*measuresPerScale;
+constexpr int measureCount = 3*measuresPerPlane;
 
 //Like libjxl, a scale is only scored when the scale above it (or the image, for the first) is at least 8x8.
 int scoredScales(int64_t width, int64_t height){
@@ -123,8 +128,8 @@ int scoredScales(int64_t width, int64_t height){
     for (int scale = 0; scale < 6; scale++){
         if (width < 8 || height < 8) break;
         scales++;
-        width = (width-1)/2+1;
-        height = (height-1)/2+1;
+        width = halveSize(width);
+        height = halveSize(height);
     }
     return scales;
 }
@@ -134,8 +139,8 @@ int64_t sumsSize(int64_t width, int64_t height){
     int64_t result = 0;
     for (int scale = 0; scale < 6; scale++){
         result += 3*sumsPerWorkgroup*((width-1)/scoreThreads+1);
-        width = (width-1)/2+1;
-        height = (height-1)/2+1;
+        width = halveSize(width);
+        height = halveSize(height);
     }
     return result;
 }
@@ -147,11 +152,11 @@ int64_t scoreRowsSize(int64_t width, int64_t height, int scales){
     int64_t w = width;
     int64_t h = height;
     for (int scale = 1; scale < scales; scale++){
-        w = (w-1)/2+1;
-        h = (h-1)/2+1;
-        smallerScales += 3*5*w*h;
+        w = halveSize(w);
+        h = halveSize(h);
+        smallerScales += 3*scoreSignals*w*h;
     }
-    return std::max(5*width*height, smallerScales);
+    return std::max(scoreSignals*width*height, smallerScales);
 }
 
 //Working memory of the score kernels.
@@ -168,8 +173,8 @@ void placeScoreJobs(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, Vk
     int64_t width = baseWidth;
     int64_t height = baseHeight;
     for (int scale = 0; scale < firstScale; scale++){
-        width = (width-1)/2+1;
-        height = (height-1)/2+1;
+        width = halveSize(width);
+        height = halveSize(height);
     }
 
     fillKernelArguments(0, kernelArguments, im1, im2, rows, gaussianhandle.coefficients_d, planeStride, baseWidth, baseHeight, firstScale, firstPlane, planes, zero);
@@ -205,8 +210,8 @@ void placeAllscore_map(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff,
 }
 //libjxl's Msssim::Score from the sums written by placeAllscore_map, in double like libjxl.
 double final_score(const float* sums, int64_t width, int64_t height){
-    //measures[plane*36 + scale*6 + norm*3 + map], map 0: ssim, 1: artifact, 2: detail lost
-    double measures[108] = {};
+    //measures[plane*measuresPerPlane + scale*measuresPerScale + norm*3 + map], map 0: ssim, 1: artifact, 2: detail lost
+    double measures[measureCount] = {};
     const int scales = scoredScales(width, height);
     const float* workgroupSums = sums;
     for (int scale = 0; scale < scales; scale++){
@@ -220,16 +225,16 @@ double final_score(const float* sums, int64_t width, int64_t height){
             workgroupSums += sumsPerWorkgroup*workgroups;
             //the shader's sums: ssim, artifact, detail lost, then their 4th powers
             for (int map = 0; map < 3; map++){
-                measures[plane*36 + scale*6 + map] = onePerPixels * total[map];
-                measures[plane*36 + scale*6 + 3 + map] = std::sqrt(std::sqrt(onePerPixels * total[3 + map]));
+                measures[plane*measuresPerPlane + scale*measuresPerScale + map] = onePerPixels * total[map];
+                measures[plane*measuresPerPlane + scale*measuresPerScale + 3 + map] = std::sqrt(std::sqrt(onePerPixels * total[3 + map]));
             }
         }
-        width = (width-1)/2+1;
-        height = (height-1)/2+1;
+        width = halveSize(width);
+        height = halveSize(height);
     }
 
     double ssim = 0.0;
-    for (int i = 0; i < 108; i++){
+    for (int i = 0; i < measureCount; i++){
         ssim += weights[i] * std::abs(measures[i]);
     }
     ssim = ssim * 0.9562382616834844;

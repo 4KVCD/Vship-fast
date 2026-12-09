@@ -61,10 +61,12 @@ void placeL2diffs(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDe
     uint8_t kernelArguments[128];
     fillKernelArguments(0, kernelArguments, planes, ac, dc, width, a[0], a[1], a[2], a[3], mfWeights[0], mfWeights[1], mfWeights[2], lfWeights[0], lfWeights[1], lfWeights[2]);
     deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, bl_x, 1, 1);
+    //the kernel reads placeGetdiffmap's planes up to hf2's second (plane 20; its layout is in butter/main.hpp)
+    const uint64_t planesRead = 21;
     deviceHelper->device.placeMemoryBarriers(cmdBuff, {
         {ac, 3*width*sizeof(float), VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT},
         {dc, 3*width*sizeof(float), VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT},
-        {planes, 21*width*sizeof(float), VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT}
+        {planes, planesRead*width*sizeof(float), VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT}
     });
 }
 

@@ -2,13 +2,17 @@
 
 namespace cvvdp{
 
+//Whether the display shows the input through PQ: an SDR display shows it as sRGB whatever its actual transfer function
+bool displayUsesPQ(DisplayColorspace isHDR, Vship_TransferFunction_t transferFunction){
+    return isHDR && transferFunction == Vship_TRC_PQ;
+}
+
 //One image's linear RGB planes in to the DKL planes out (displayToDKL in shaders/colors.slang): the display model,
 //the image's primaries to XYZ, then DKL. in and out may be the same planes.
 void placeDisplayToDKL(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress in[3], VkDeviceAddress out[3], int64_t size, float Y_peak, float Y_black, float Y_refl, float exposure, Vship_TransferFunction_t transferFunction, DisplayColorspace isHDR, Vship_Primaries_t primaries){
     int th_x = 256;
     int64_t bl_x = (size+th_x-1)/th_x;
-    //an SDR display shows the input as sRGB whatever its actual transfer function
-    const int pq = (isHDR && transferFunction == Vship_TRC_PQ) ? 1 : 0;
+    const int pq = displayUsesPQ(isHDR, transferFunction) ? 1 : 0;
 
     VkPipeline pipeline = deviceHelper->cachedPipeline["colorsCVVDP.spv:displayToDKL"];
     uint8_t kernelArguments[128];
@@ -29,8 +33,7 @@ void placeDisplayToDKL(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff,
 void placeYUVToDKL(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, const VshipColorConvert::Converter::PixelConversion& conversion, VkDeviceAddress out[3], int64_t width, int64_t height, float Y_peak, float Y_black, float Y_refl, float exposure, Vship_TransferFunction_t transferFunction, DisplayColorspace isHDR, Vship_Primaries_t primaries){
     const int th_x = 256;
     const int64_t bl_x = (width+th_x-1)/th_x;
-    //an SDR display shows the input as sRGB whatever its actual transfer function
-    const int pq = (isHDR && transferFunction == Vship_TRC_PQ) ? 1 : 0;
+    const int pq = displayUsesPQ(isHDR, transferFunction) ? 1 : 0;
     const uint32_t zero = 0;
 
     VkPipeline pipeline = deviceHelper->cachedPipeline["colorsCVVDP.spv:yuvToDKL"];

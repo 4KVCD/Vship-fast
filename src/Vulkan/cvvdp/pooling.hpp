@@ -2,12 +2,21 @@
 
 namespace cvvdp{
 
+//The conditions of a reduceSum or reduceSums job, bits as shaders/pooling.slang reads them
+constexpr uint32_t REDUCE_DIVIDE = 1;         //divide the sum by the size
+constexpr uint32_t REDUCE_INVERSE_POWER = 2;  //apply the inverse power to the result
+constexpr uint32_t REDUCE_POWER = 4;          //apply the power to the inputs (multiplied by scale first)
+constexpr uint32_t REDUCE_SAFE_POW = 8;       //pycvvdp's safe_pow for both powers
+constexpr uint32_t REDUCE_CLAMP_MIN = 16;     //clamp the inputs at 0.01 first
+//The inputs a reduceSum workgroup adds, and reduceSums' blocks
+constexpr int64_t reduceBlockSize = 1024;
+
 template<int power, bool applyPower, bool applyInversePower>
 void placeReduceSum(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress dst, VkDeviceAddress src, int64_t size, bool divide, float scale, bool safePow, bool clampMin){
     constexpr uint th_x = 1024;
     int64_t bl_x = (size+th_x-1)/th_x;
 
-    uint conditions = (clampMin ? 16 : 0)|(safePow ? 8 : 0)|(applyPower ? 4 : 0)|(applyInversePower ? 2 : 0)|(divide ? 1 : 0);
+    uint conditions = (clampMin ? REDUCE_CLAMP_MIN : 0)|(safePow ? REDUCE_SAFE_POW : 0)|(applyPower ? REDUCE_POWER : 0)|(applyInversePower ? REDUCE_INVERSE_POWER : 0)|(divide ? REDUCE_DIVIDE : 0);
     VkPipeline pipeline = deviceHelper->cachedPipeline["poolingCVVDP.spv:reduceSum"];
     uint8_t kernelArguments[128];
     fillKernelArguments(0, kernelArguments, dst, src, size, power, conditions, scale);
@@ -72,65 +81,18 @@ class BatchedMeans{
     VkDeviceAddress jobs_d = 0;
     ReduceJob* jobsCPU = NULL;
     std::vector<int64_t> passFirstJob; //the jobs of pass p are passFirstJob[p] .. passFirstJob[p+1]-1
-    std::vector<int64_t> passBlocks; //blocks of 1024 inputs of the largest job of each pass
+    std::vector<int64_t> passBlocks; //blocks of reduceBlockSize inputs of the largest job of each pass
     VkDeviceAddress scratchBegin = 0;
     VkDeviceAddress scratchEnd = 0;
 public:
-    //scratch receives the means' partial sums, 2*ceil(size/1024) floats per mean, and must not overlap dst or src
+    //scratch receives the means' partial sums, 2*ceil(size/reduceBlockSize) floats per mean, and must not overlap
+    //dst or src
     void init(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, const std::vector<MeanJob>& means, VkDeviceAddress scratch){
         this->deviceHelper = deviceHelper;
         scratchBegin = scratch;
-        //the dispatches of each mean, as placeComputeMean places them
-        std::vector<std::vector<ReduceJob>> passes;
-        for (const MeanJob& mean : means){
-            const uint32_t keep = (mean.clampMin ? 16 : 0)|(mean.safePow ? 8 : 0);
-            const uint32_t divide = mean.divide ? 1 : 0;
-            const int64_t partials = (mean.size+1023)/1024;
-            VkDeviceAddress buffers[3] = {scratch, scratch+sizeof(float)*partials, mean.src};
-            scratch += 2*sizeof(float)*partials;
-            int oscillator = 2; //the source of the next dispatch: the input, then the partial sums back and forth
-            int64_t size = mean.size;
-            size_t pass = 0;
-            while (true){
-                const bool first = (oscillator == 2);
-                const bool last = (size <= 1024);
-                const int destination = first ? 0 : (oscillator^1);
-                ReduceJob job;
-                job.dst = last ? mean.dst : buffers[destination];
-                job.src = buffers[oscillator];
-                job.size = size;
-                job.conditions = keep|(first ? 4|divide : 0)|(last ? 2 : 0);
-                job.scale = mean.scale;
-                if (passes.size() <= pass) passes.resize(pass+1);
-                passes[pass].push_back(job);
-                if (last) break;
-                oscillator = destination;
-                size = (size+1023)/1024;
-                pass++;
-            }
-        }
+        const std::vector<std::vector<ReduceJob>> passes = planDispatches(means, scratch);
         scratchEnd = scratch;
-
-        int64_t jobCount = 0;
-        for (const auto& pass : passes) jobCount += pass.size();
-        jobs_d = deviceHelper->device.mallocDevice(sizeof(ReduceJob)*jobCount);
-        jobsCPU = (ReduceJob*)deviceHelper->device.mallocHost(sizeof(ReduceJob)*jobCount);
-        if (jobs_d == 0 || jobsCPU == NULL){
-            throw VshipError(OutOfVRAM, __FILE__, __LINE__);
-        }
-        int64_t index = 0;
-        for (const auto& pass : passes){
-            passFirstJob.push_back(index);
-            int64_t blocks = 0;
-            for (const ReduceJob& job : pass){
-                jobsCPU[index++] = job;
-                blocks = std::max(blocks, (job.size+1023)/1024);
-            }
-            passBlocks.push_back(blocks);
-        }
-        passFirstJob.push_back(index);
-        deviceHelper->device.memCpyHtoD(cmdBuff, jobs_d, jobsCPU, sizeof(ReduceJob)*jobCount);
-        deviceHelper->device.placeMemoryBarriers(cmdBuff, {{jobs_d, sizeof(ReduceJob)*jobCount, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT}});
+        uploadJobs(cmdBuff, passes);
     }
     //dst holds the extent of all the means' results, for the barrier after them
     void place(VkCommandBuffer cmdBuff, VkDeviceAddress dst, size_t dstSize){
@@ -150,6 +112,64 @@ public:
     void destroy(){
         if (jobs_d != 0) deviceHelper->device.freeDevice(jobs_d);
         if (jobsCPU != NULL) deviceHelper->device.freeHost(jobsCPU);
+    }
+private:
+    //The dispatches of each mean, as placeComputeMean places them, by their rank (passes[rank]); scratch is moved past
+    //the partial sums they take
+    static std::vector<std::vector<ReduceJob>> planDispatches(const std::vector<MeanJob>& means, VkDeviceAddress& scratch){
+        std::vector<std::vector<ReduceJob>> passes;
+        for (const MeanJob& mean : means){
+            const uint32_t keep = (mean.clampMin ? REDUCE_CLAMP_MIN : 0)|(mean.safePow ? REDUCE_SAFE_POW : 0);
+            const uint32_t divide = mean.divide ? REDUCE_DIVIDE : 0;
+            const int64_t partials = (mean.size+reduceBlockSize-1)/reduceBlockSize;
+            VkDeviceAddress buffers[3] = {scratch, scratch+sizeof(float)*partials, mean.src};
+            scratch += 2*sizeof(float)*partials;
+            int oscillator = 2; //the source of the next dispatch: the input, then the partial sums back and forth
+            int64_t size = mean.size;
+            size_t pass = 0;
+            while (true){
+                const bool first = (oscillator == 2);
+                const bool last = (size <= reduceBlockSize);
+                const int destination = first ? 0 : (oscillator^1);
+                ReduceJob job;
+                job.dst = last ? mean.dst : buffers[destination];
+                job.src = buffers[oscillator];
+                job.size = size;
+                job.conditions = keep|(first ? REDUCE_POWER|divide : 0)|(last ? REDUCE_INVERSE_POWER : 0);
+                job.scale = mean.scale;
+                if (passes.size() <= pass) passes.resize(pass+1);
+                passes[pass].push_back(job);
+                if (last) break;
+                oscillator = destination;
+                size = (size+reduceBlockSize-1)/reduceBlockSize;
+                pass++;
+            }
+        }
+        return passes;
+    }
+    //Copies the jobs to the GPU in cmdBuff, pass after pass, with each pass's first job and the blocks of its
+    //largest job
+    void uploadJobs(VkCommandBuffer cmdBuff, const std::vector<std::vector<ReduceJob>>& passes){
+        int64_t jobCount = 0;
+        for (const auto& pass : passes) jobCount += pass.size();
+        jobs_d = deviceHelper->device.mallocDevice(sizeof(ReduceJob)*jobCount);
+        jobsCPU = (ReduceJob*)deviceHelper->device.mallocHost(sizeof(ReduceJob)*jobCount);
+        if (jobs_d == 0 || jobsCPU == NULL){
+            throw VshipError(OutOfVRAM, __FILE__, __LINE__);
+        }
+        int64_t index = 0;
+        for (const auto& pass : passes){
+            passFirstJob.push_back(index);
+            int64_t blocks = 0;
+            for (const ReduceJob& job : pass){
+                jobsCPU[index++] = job;
+                blocks = std::max(blocks, (job.size+reduceBlockSize-1)/reduceBlockSize);
+            }
+            passBlocks.push_back(blocks);
+        }
+        passFirstJob.push_back(index);
+        deviceHelper->device.memCpyHtoD(cmdBuff, jobs_d, jobsCPU, sizeof(ReduceJob)*jobCount);
+        deviceHelper->device.placeMemoryBarriers(cmdBuff, {{jobs_d, sizeof(ReduceJob)*jobCount, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT}});
     }
 };
 

@@ -27,8 +27,8 @@ void placeDownsampleScales(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdB
     for (int scale = 1; scale <= 5; scale++){
         placeDownsample(deviceHelper, cmdBuff, planes[0]+sizeof(float)*index, planes[1]+sizeof(float)*index, planes[2]+sizeof(float)*index, planes[0]+sizeof(float)*(index+nw*nh), planes[1]+sizeof(float)*(index+nw*nh), planes[2]+sizeof(float)*(index+nw*nh), nw, nh, scale == 5);
         index += nw*nh;
-        nw = (nw - 1)/2 + 1;
-        nh = (nh - 1)/2 + 1;
+        nw = halveSize(nw);
+        nh = halveSize(nh);
     }
 }
 

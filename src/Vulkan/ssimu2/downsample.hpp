@@ -2,13 +2,18 @@
 
 namespace ssimu2{
 
+//The width or height of the next smaller scale (the halved size, rounded up)
+int64_t halveSize(int64_t size){
+    return (size-1)/2+1;
+}
+
 //Floats of a plane holding the 6 scales of a width x height image one after the other.
 int64_t getTotalScaleSize(int64_t width, int64_t height){
     int64_t result = 0;
     for (int scale = 0; scale < 6; scale++){
         result += width*height;
-        width = (width-1)/2+1;
-        height = (height-1)/2+1;
+        width = halveSize(width);
+        height = halveSize(height);
     }
     return result;
 }

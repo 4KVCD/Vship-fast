@@ -87,7 +87,7 @@ std::vector<MeanJob> finalPoolingMeans(VkDeviceAddress mem_d, int64_t resize_wid
     return means;
 }
 
-VkDeviceAddress placeCVVDPFinalStage(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, float* outputScoresCPU, bool outputDistmap, VkDeviceAddress mem_d, int64_t source_width, int64_t source_height, int64_t resize_width, int64_t resize_height, CSF_Handler& csfhandle, GaussianHandle& gaussianhandle, BatchedMeans<2>& pooling, DisplayModel* model){
+VkDeviceAddress placeCVVDPFinalStage(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, float* outputScoresCPU, VkDeviceAddress mem_d, int64_t source_width, int64_t source_height, int64_t resize_width, int64_t resize_height, CSF_Handler& csfhandle, GaussianHandle& gaussianhandle, BatchedMeans<2>& pooling, DisplayModel* model){
     const int64_t pyramidSize = LpyrMemoryNeedPerPlane(resize_width, resize_height, model->get_screen_ppd());
 
     const int levels = get_frequencies(resize_width, resize_height, model->get_screen_ppd()).size();
@@ -152,10 +152,6 @@ VkDeviceAddress placeCVVDPFinalStage(VshipDeviceHelper* deviceHelper, VkCommandB
 
     deviceHelper->device.memCpyDtoH(cmdBuff, outputScoresCPU, temp, sizeof(float)*levels*4);
     deviceHelper->device.placeMemoryBarriers(cmdBuff, {{temp, sizeof(float)*levels*4, VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT}});
-
-    if (outputDistmap){
-        placeCVVDPDistmap(deviceHelper, cmdBuff, mem_d, resize_width, resize_height, model);
-    }
 
     return memPlace1[0][0];
 }
@@ -303,7 +299,7 @@ public:
         beginCmdBuffer(cmdBuffs[2]);
         //preprocess phase goes up to having temporally filtered planes filled up; the distortion map is only
         //computed for the frames that ask for it (run)
-        distmapAddress = placeCVVDPFinalStage(deviceHelper, cmdBuffs[2], outputScoresCPU, false, mem_d, source_width, source_height, resize_width, resize_height, csf_handler, gaussianhandle, pooling, model);
+        distmapAddress = placeCVVDPFinalStage(deviceHelper, cmdBuffs[2], outputScoresCPU, mem_d, source_width, source_height, resize_width, resize_height, csf_handler, gaussianhandle, pooling, model);
         endCmdBuffer(cmdBuffs[2]);
 
         fence->synchronize();

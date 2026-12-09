@@ -68,7 +68,11 @@ enum BlurPostOp {
     BLUR_POST_SUBTRACT_AMPLIFY_RANGE = 5  //second = mem_d - blur, then dst = AmplifyRangeAroundZero(blur, w)
 };
 
-//dst = blur i of mem_d (see GaussianHandle), both passes in one kernel (separableBlur.slang, 32x64 outputs per
+//The outputs of a separableBlur.slang workgroup (TILE_X x TILE_Y there), opsinDynamicsBlur's too
+constexpr uint64_t separableBlurTileX = 32;
+constexpr uint64_t separableBlurTileY = 64;
+
+//dst = blur i of mem_d (see GaussianHandle), both passes in one kernel (separableBlur.slang, a tile of outputs per
 //workgroup), then the pass postOp. temp is not needed: the kernel does not go through memory between its passes.
 void placeBlur(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress dst, VkDeviceAddress mem_d, VkDeviceAddress temp, uint64_t width, uint64_t height, GaussianHandle& gaussianHandle, int i, VkDeviceAddress second = 0, BlurPostOp postOp = BLUR_POST_NONE, float w = 0.0f){
     (void)temp;
@@ -76,7 +80,7 @@ void placeBlur(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDevic
     VkPipeline pipeline = deviceHelper->cachedPipeline["separableBlur" + radius + "Butter.spv:separableBlur" + radius];
     uint8_t kernelArguments[128];
     fillKernelArguments(0, kernelArguments, mem_d, dst, width, height, gaussianHandle.get(i), second, (int)postOp, w);
-    deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, (width-1)/32+1, (height-1)/64+1, 1);
+    deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, (width-1)/separableBlurTileX+1, (height-1)/separableBlurTileY+1, 1);
     std::vector<MemoryBarrierPipeline> barriers = {
         {mem_d, width*height*sizeof(float), VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT},
         {dst, width*height*sizeof(float), VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT}

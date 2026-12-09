@@ -18,9 +18,10 @@ void placeMalta(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, const 
     float norm2_0gt1, norm2_0lt1;
     maltaWeights(w_0gt1, w_0lt1, norm1, mulli, norm2_0gt1, norm2_0lt1);
 
-    //32x32 outputs per workgroup (MALTA_TILE in maltaDiff.slang)
-    const uint64_t bl_x = (width - 1)/32 + 1;
-    const uint64_t bl_y = (height - 1)/32 + 1;
+    //maltaTile x maltaTile outputs per workgroup (MALTA_TILE in maltaDiff.slang)
+    const uint64_t maltaTile = 32;
+    const uint64_t bl_x = (width - 1)/maltaTile + 1;
+    const uint64_t bl_y = (height - 1)/maltaTile + 1;
 
     VkPipeline pipeline = deviceHelper->fp64Shader("maltaDiff", entry);
     uint8_t kernelArguments[128];

@@ -9,8 +9,8 @@ void placeOpsinDynamicsImage(VshipDeviceHelper* deviceHelper, VkCommandBuffer cm
     uint8_t kernelArguments[128];
     const int writeHalfScale = (halfScale != 0) ? 1 : 0;
     fillKernelArguments(0, kernelArguments, src[0], src[1], src[2], dst[0], dst[1], dst[2], width, height, gaussianHandle.get(0), intensity_multiplier, halfScale, writeHalfScale);
-    //32x64 outputs per workgroup, as separableBlur
-    deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, (width-1)/32+1, (height-1)/64+1, 1);
+    //a tile of outputs per workgroup, as separableBlur
+    deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, (width-1)/separableBlurTileX+1, (height-1)/separableBlurTileY+1, 1);
     std::vector<MemoryBarrierPipeline> barriers(6);
     for (uint i = 0; i < 3; i++){
         barriers[2*i] = {src[i], height*width*sizeof(float), VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT};
