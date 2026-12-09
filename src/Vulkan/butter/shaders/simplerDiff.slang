@@ -77,8 +77,14 @@ void L2diff(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID, uni
 // - block_diff_ac[c] gets L2DiffAsymmetric of the high frequencies (c < 2), then L2Diff of the medium ones;
 // - block_diff_dc[c] gets SetL2Diff of the low ones, converted by XybLowFreqToVals first (which separateFrequencies
 //   used to do in place in a pass of its own).
-// planes holds placeGetdiffmap's planes (plane k at planes + k*width): lf1 3-5, mf1 6-8, hf1 9-10, lf2 13-15,
-// mf2 16-18, hf2 19-20; ac and dc hold 3 planes each.
+// planes holds placeGetdiffmap's planes (plane k at planes + k*width, the layout of butter/main.hpp): lf1 3-5, mf1
+// 6-8, hf1 9-10, lf2 13-15, mf2 16-18, hf2 19-20; ac and dc hold 3 planes each.
+static const int PLANE_LF1 = 3;
+static const int PLANE_MF1 = 6;
+static const int PLANE_HF1 = 9;
+static const int PLANE_LF2 = 13;
+static const int PLANE_MF2 = 16;
+static const int PLANE_HF2 = 19;
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void L2diffs(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID, uniform float* planes, uniform float* ac, uniform float* dc, uniform uint64_t width, uniform float asym0gt1X, uniform float asym0lt1X, uniform float asym0gt1Y, uniform float asym0lt1Y, uniform float mfX, uniform float mfY, uniform float mfB, uniform float lfX, uniform float lfY, uniform float lfB){
@@ -96,13 +102,13 @@ void L2diffs(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID, un
     for (int c = 0; c < 3; c++){
         acIn[c] = ac[c*width + x];
         if (c < 2){
-            hf1[c] = planes[(9+c)*width + x];
-            hf2[c] = planes[(19+c)*width + x];
+            hf1[c] = planes[(PLANE_HF1+c)*width + x];
+            hf2[c] = planes[(PLANE_HF2+c)*width + x];
         }
-        mf1[c] = planes[(6+c)*width + x];
-        mf2[c] = planes[(16+c)*width + x];
-        lf1[c] = planes[(3+c)*width + x];
-        lf2[c] = planes[(13+c)*width + x];
+        mf1[c] = planes[(PLANE_MF1+c)*width + x];
+        mf2[c] = planes[(PLANE_MF2+c)*width + x];
+        lf1[c] = planes[(PLANE_LF1+c)*width + x];
+        lf2[c] = planes[(PLANE_LF2+c)*width + x];
     }
     lf1 = XybLowFreqToVals_Device(lf1);
     lf2 = XybLowFreqToVals_Device(lf2);

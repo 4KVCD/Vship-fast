@@ -8,6 +8,12 @@ constexpr int recursiveGaussianRadius = 5; //round(3.2795*1.5 + 0.2546), RADIUS 
 //Layout of the coefficient buffer: the 3 terms (k = 1, 3, 5 of the paper) of mul_in, mul_prev and mul_prev2
 //with 4 lanes each (the horizontal pass computes 4 outputs at a time like libjxl), then n2 and d1.
 constexpr int recursiveGaussianCoefficients = 3*12 + 3 + 3;
+//where each kind of coefficient starts in the buffer (MUL_IN .. D1 in shaders/scoreSSIMU2.slang)
+constexpr int coefficientsMulIn = 0;
+constexpr int coefficientsMulPrev = 12;
+constexpr int coefficientsMulPrev2 = 24;
+constexpr int coefficientsN2 = 36;
+constexpr int coefficientsD1 = 39;
 
 //Inverts a 3x3 matrix in place like libjxl's Inv3x3Matrix (lib/jxl/base/matrix_ops.h).
 inline void invert3x3(double m[3][3]){
@@ -73,11 +79,11 @@ inline int computeRecursiveGaussian(double sigma, float* out){
         beta[y] = e;
     }
 
-    float* mul_in = out;
-    float* mul_prev = out + 12;
-    float* mul_prev2 = out + 24;
-    float* n2_out = out + 36;
-    float* d1_out = out + 39;
+    float* mul_in = out + coefficientsMulIn;
+    float* mul_prev = out + coefficientsMulPrev;
+    float* mul_prev2 = out + coefficientsMulPrev2;
+    float* n2_out = out + coefficientsN2;
+    float* d1_out = out + coefficientsD1;
     for (int i = 0; i < 3; i++){
         const double n2 = -beta[i] * std::cos(omega[i] * (radius + 1.0));
         const double d1 = -2.0 * std::cos(omega[i]);

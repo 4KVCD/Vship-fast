@@ -7,12 +7,19 @@
 // rows in libjxl's blocks of 4 outputs) so that they round like libjxl's. blurColumnsAndScore uses each blurred
 // pixel right away for the SSIM and edge difference maps and sums them, and the scores are finished on the CPU.
 //
-// The coefficient buffer holds mul_in, mul_prev and mul_prev2 (3 terms of 4 lanes each), then n2 and d1
-// (GaussianHandle in gaussianblur.hpp).
+// The coefficient buffer holds mul_in, mul_prev and mul_prev2 (3 terms of 4 lanes each), then n2 and d1 (3 terms
+// each), from the offsets below (GaussianHandle in gaussianblur.hpp writes them there).
+static const int MUL_IN = 0;
+static const int MUL_PREV = 12;
+static const int MUL_PREV2 = 24;
+static const int N2 = 36;
+static const int D1 = 39;
 
 static const int RADIUS = 5;  // recursiveGaussianRadius
 static const int SIGNALS = 5; // img1*img1, img2*img2, img1*img2, img1, img2
 static const int THREADS = 64;
+// the sums a blurColumnsAndScore workgroup writes per plane: ssim, artifact and detail lost, then their 4th powers
+static const int SUMS_PER_WORKGROUP = 6;
 static const float kC2 = 0.0009f;
 
 // Returns x. Its bits go through an OR with a zero only known at run time, so the compiler cannot fuse the
@@ -62,7 +69,7 @@ Job findJob(int64_t planeStride, int64_t baseWidth, int64_t baseHeight, int firs
     job.sums = 0;
     for (int sc = 0; sc < scale; sc++){
         job.image += w*h;
-        job.sums += 3*6*((w - 1)/THREADS + 1);
+        job.sums += 3*SUMS_PER_WORKGROUP*((w - 1)/THREADS + 1);
         if (sc >= firstScale) job.rows += (uint64_t)planes*SIGNALS*w*h;
         w = (w - 1)/2 + 1;
         h = (h - 1)/2 + 1;
@@ -70,7 +77,7 @@ Job findJob(int64_t planeStride, int64_t baseWidth, int64_t baseHeight, int firs
     const int plane = firstPlane + slot;
     job.image += (uint64_t)plane*(uint64_t)planeStride;
     job.rows += (uint64_t)slot*SIGNALS*w*h;
-    job.sums += (uint64_t)plane*6*((w - 1)/THREADS + 1);
+    job.sums += (uint64_t)plane*SUMS_PER_WORKGROUP*((w - 1)/THREADS + 1);
     job.width = (int)w;
     job.height = (int)h;
     return job;
@@ -143,9 +150,9 @@ void blurRows(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID, u
     const int y0 = blockIdx.x*ROW_GROUP;
     const uint64_t planeSize = (uint64_t)width*(uint64_t)height;
 
-    const float4 mulIn = float4(coefficients[4*k], coefficients[4*k+1], coefficients[4*k+2], coefficients[4*k+3]);
-    const float4 mulPrev = float4(coefficients[12+4*k], coefficients[12+4*k+1], coefficients[12+4*k+2], coefficients[12+4*k+3]);
-    const float4 mulPrev2 = float4(coefficients[24+4*k], coefficients[24+4*k+1], coefficients[24+4*k+2], coefficients[24+4*k+3]);
+    const float4 mulIn = float4(coefficients[MUL_IN+4*k], coefficients[MUL_IN+4*k+1], coefficients[MUL_IN+4*k+2], coefficients[MUL_IN+4*k+3]);
+    const float4 mulPrev = float4(coefficients[MUL_PREV+4*k], coefficients[MUL_PREV+4*k+1], coefficients[MUL_PREV+4*k+2], coefficients[MUL_PREV+4*k+3]);
+    const float4 mulPrev2 = float4(coefficients[MUL_PREV2+4*k], coefficients[MUL_PREV2+4*k+1], coefficients[MUL_PREV2+4*k+2], coefficients[MUL_PREV2+4*k+3]);
     float prev = 0.0f;
     float prev2 = 0.0f;
     const int termIndex = threadIdx.y; // s*TERMS + k
@@ -218,14 +225,14 @@ void blurRows(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID, u
 // one column per thread, ROW_CHUNK rows at a time. Then all threads compute the maps of these rows and the first
 // pair of warps adds them up, one column per thread in row order. Each workgroup writes the sums over its columns
 // of the ssim error, the ringing (artifact) and the blurring (detail lost) and of their 4th powers into
-// sums[6*blockIdx.x...].
+// sums[SUMS_PER_WORKGROUP*blockIdx.x...].
 static const int COLUMN_GROUP = THREADS;
 // 8 rather than 16, for the same reason as CHUNK in blurRows
 static const int ROW_CHUNK = 8;
 static const int MAP_ROWS = (ROW_CHUNK + SIGNALS - 1)/SIGNALS; // the rows of a chunk whose maps one thread computes
 groupshared float blurredChunk[SIGNALS][ROW_CHUNK*COLUMN_GROUP];
 groupshared float valuesChunk[3][ROW_CHUNK*COLUMN_GROUP]; // ssim, artifact, detail lost
-groupshared float columnSums[6][COLUMN_GROUP];
+groupshared float columnSums[SUMS_PER_WORKGROUP][COLUMN_GROUP];
 
 // A chunk's memory reads are issued together into registers, the next chunk's while the current one is computed,
 // so that the wait for memory is hidden.
@@ -242,6 +249,17 @@ void loadColumnChunk(float* plane, int r0, int width, int height, out float topI
     }
 }
 
+// One step of the vertical recurrence of the 3 terms for the next input: y1 and y2 hold each term's outputs n-1 and
+// n-2 and move down by one
+void stepRecurrence(float n2[3], float d1[3], float input, inout float y1[3], inout float y2[3]){
+    [ForceUnroll]
+    for (int k = 0; k < 3; k++){
+        const float yk = fma(n2[k], input, fma(-d1[k], y1[k], -y2[k]));
+        y2[k] = y1[k];
+        y1[k] = yk;
+    }
+}
+
 // The pixels of the rows r0 + s + m*SIGNALS whose maps thread s computes
 void loadMapPixels(float* img1, float* img2, int s, int r0, int x, int width, int height, out float pixels1[MAP_ROWS], out float pixels2[MAP_ROWS]){
     [ForceUnroll]
@@ -250,6 +268,32 @@ void loadMapPixels(float* img1, float* img2, int s, int r0, int x, int width, in
         const uint64_t pixel = (uint64_t)min(y, height - 1)*(uint64_t)width + (uint64_t)x;
         pixels1[m] = img1[pixel];
         pixels2[m] = img2[pixel];
+    }
+}
+
+// The first RADIUS-1 steps of the recurrence, outputs -RADIUS+1 .. -1, which only fill it
+void warmUpRecurrence(float* plane, int width, int height, float n2[3], float d1[3], inout float y1[3], inout float y2[3]){
+    for (int n = -RADIUS + 1; n < 0; n++){
+        const int bottom = n + RADIUS - 1;
+        const float input = 0.0f + ((bottom < height) ? plane[(uint64_t)bottom*(uint64_t)width] : 0.0f);
+        stepRecurrence(n2, d1, input, y1, y2);
+    }
+}
+
+// Adds the chunk's rows of this thread's column to its compensated (Kahan) sums: the 3 maps and their 4th powers
+void addKahan(int lane, int rowsInChunk, inout float total[SUMS_PER_WORKGROUP], inout float compensation[SUMS_PER_WORKGROUP]){
+    for (int rr = 0; rr < rowsInChunk; rr++){
+        const float ssim = valuesChunk[0][rr*COLUMN_GROUP + lane];
+        const float artifact = valuesChunk[1][rr*COLUMN_GROUP + lane];
+        const float detailLost = valuesChunk[2][rr*COLUMN_GROUP + lane];
+        const float values[SUMS_PER_WORKGROUP] = {ssim, artifact, detailLost, (ssim*ssim)*(ssim*ssim), (artifact*artifact)*(artifact*artifact), (detailLost*detailLost)*(detailLost*detailLost)};
+        [ForceUnroll]
+        for (int i = 0; i < SUMS_PER_WORKGROUP; i++){
+            const float v = values[i] - compensation[i];
+            const float t = total[i] + v;
+            compensation[i] = (t - total[i]) - v;
+            total[i] = t;
+        }
     }
 }
 
@@ -274,28 +318,18 @@ void blurColumnsAndScore(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV
     float n2[3], d1[3];
     [ForceUnroll]
     for (int k = 0; k < 3; k++){
-        n2[k] = coefficients[36+k];
-        d1[k] = coefficients[39+k];
+        n2[k] = coefficients[N2+k];
+        d1[k] = coefficients[D1+k];
     }
     float y1[3] = {0.0f, 0.0f, 0.0f}; // outputs n-1 and n-2 of each term
     float y2[3] = {0.0f, 0.0f, 0.0f};
     float* plane = rows + s*planeSize + column;
 
-    // the first RADIUS-1 steps, outputs -RADIUS+1 .. -1, only fill the recurrence
-    for (int n = -RADIUS + 1; n < 0; n++){
-        const int bottom = n + RADIUS - 1;
-        const float input = 0.0f + ((bottom < height) ? plane[(uint64_t)bottom*(uint64_t)width] : 0.0f);
-        [ForceUnroll]
-        for (int k = 0; k < 3; k++){
-            const float yk = fma(n2[k], input, fma(-d1[k], y1[k], -y2[k]));
-            y2[k] = y1[k];
-            y1[k] = yk;
-        }
-    }
+    warmUpRecurrence(plane, width, height, n2, d1, y1, y2);
 
     // Compensated (Kahan) sums of the first pair of warps: a column can be thousands of pixels long.
-    float total[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float compensation[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float total[SUMS_PER_WORKGROUP] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float compensation[SUMS_PER_WORKGROUP] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     float topIn[ROW_CHUNK], bottomIn[ROW_CHUNK], pixels1[MAP_ROWS], pixels2[MAP_ROWS];
     loadColumnChunk(plane, 0, width, height, topIn, bottomIn);
@@ -305,13 +339,7 @@ void blurColumnsAndScore(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV
         [ForceUnroll]
         for (int i = 0; i < ROW_CHUNK; i++){
             if (i < rowsInChunk){
-                const float input = topIn[i] + bottomIn[i];
-                [ForceUnroll]
-                for (int k = 0; k < 3; k++){
-                    const float yk = fma(n2[k], input, fma(-d1[k], y1[k], -y2[k]));
-                    y2[k] = y1[k];
-                    y1[k] = yk;
-                }
+                stepRecurrence(n2, d1, topIn[i] + bottomIn[i], y1, y2);
                 blurredChunk[s][i*COLUMN_GROUP + lane] = y1[0] + (y1[1] + y1[2]);
             }
         }
@@ -354,39 +382,25 @@ void blurColumnsAndScore(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV
         }
         GroupMemoryBarrierWithGroupSync();
 
-        if (s == 0 && inside){
-            for (int rr = 0; rr < rowsInChunk; rr++){
-                const float ssim = valuesChunk[0][rr*COLUMN_GROUP + lane];
-                const float artifact = valuesChunk[1][rr*COLUMN_GROUP + lane];
-                const float detailLost = valuesChunk[2][rr*COLUMN_GROUP + lane];
-                const float values[6] = {ssim, artifact, detailLost, (ssim*ssim)*(ssim*ssim), (artifact*artifact)*(artifact*artifact), (detailLost*detailLost)*(detailLost*detailLost)};
-                [ForceUnroll]
-                for (int i = 0; i < 6; i++){
-                    const float v = values[i] - compensation[i];
-                    const float t = total[i] + v;
-                    compensation[i] = (t - total[i]) - v;
-                    total[i] = t;
-                }
-            }
-        }
+        if (s == 0 && inside) addKahan(lane, rowsInChunk, total, compensation);
         GroupMemoryBarrierWithGroupSync();
     }
 
     // sum of the columns
     if (s == 0){
         [ForceUnroll]
-        for (int i = 0; i < 6; i++) columnSums[i][lane] = total[i];
+        for (int i = 0; i < SUMS_PER_WORKGROUP; i++) columnSums[i][lane] = total[i];
     }
     GroupMemoryBarrierWithGroupSync();
     for (int next = COLUMN_GROUP/2; next > 0; next /= 2){
         if (s == 0 && lane < next){
             [ForceUnroll]
-            for (int i = 0; i < 6; i++) columnSums[i][lane] += columnSums[i][lane + next];
+            for (int i = 0; i < SUMS_PER_WORKGROUP; i++) columnSums[i][lane] += columnSums[i][lane + next];
         }
         GroupMemoryBarrierWithGroupSync();
     }
     if (s == 0 && lane == 0){
         [ForceUnroll]
-        for (int i = 0; i < 6; i++) sums[6*blockIdx.x + i] = columnSums[i][0];
+        for (int i = 0; i < SUMS_PER_WORKGROUP; i++) sums[SUMS_PER_WORKGROUP*blockIdx.x + i] = columnSums[i][0];
     }
 }

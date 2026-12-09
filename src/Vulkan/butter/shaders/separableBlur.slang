@@ -59,7 +59,8 @@ static const int POST_SUBTRACT_AMPLIFY_RANGE = 5;
 static const int ROWS = TILE_Y + 2*R;          // rows of the row pass: the tile and its halo
 static const int IN_PITCH = TILE_X + 2*R + 1;  // odd, so that the lanes reading a column each do not conflict
 static const int ROW_PITCH = TILE_X + 1;
-static const int TILE_LOADS = (ROWS*(TILE_X + 2*R) + THREADS - 1)/THREADS; // input loads per thread
+static const int TILE_ELEMENTS = ROWS*(TILE_X + 2*R); // the inputs of a tile: its pixels and their halo
+static const int TILE_LOADS = (TILE_ELEMENTS + THREADS - 1)/THREADS; // input loads per thread
 // The row pass: each task computes ROW_RUN consecutive outputs of one row.
 static const int ROW_RUN = 8;
 static const int ROW_TASKS = ROWS*(TILE_X/ROW_RUN);
@@ -138,7 +139,7 @@ void loadTile(float* src, int64_t width, int64_t height, int x0, int y0, int tid
             y = mirror(y, (int)height);
             x = mirror(x, (int)width);
         }
-        loaded[m] = (i < ROWS*(TILE_X + 2*R) && x >= 0 && x < (int)width && y >= 0 && y < (int)height) ? src[(int64_t)y*width + x] : 0.0f;
+        loaded[m] = (i < TILE_ELEMENTS && x >= 0 && x < (int)width && y >= 0 && y < (int)height) ? src[(int64_t)y*width + x] : 0.0f;
     }
 }
 
@@ -149,7 +150,7 @@ void storeTile(int tid, float loaded[TILE_LOADS], bool afterAnotherTile){
     [ForceUnroll]
     for (int m = 0; m < TILE_LOADS; m++){
         const int i = tid + m*THREADS;
-        if (i < ROWS*(TILE_X + 2*R)) tile[tileRow(i)*IN_PITCH + tileColumn(i)] = loaded[m];
+        if (i < TILE_ELEMENTS) tile[tileRow(i)*IN_PITCH + tileColumn(i)] = loaded[m];
     }
     GroupMemoryBarrierWithGroupSync();
 }
