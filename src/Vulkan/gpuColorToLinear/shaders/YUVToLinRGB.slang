@@ -2,6 +2,7 @@ import vshipColorModule;
 import inverseTransferModule;
 import vshipBicubicModule;
 import anyDepthToFloat;
+import "../../util/shaders/exactMathModule";
 
 float3 ncl_yuv_to_rgb_from_kr_kb(float3 val, const float Kr, const float Kb){
     const float Kg = 1.f-Kb-Kr;
@@ -187,17 +188,11 @@ float upsampledChroma(float* src, int64_t x, int64_t r, int64_t width, int64_t h
     return src[r*width + x];
 }
 
-// Returns x. Its bits go through an OR with a zero only known at run time, so that the compiler cannot fuse the
-// operations that produced x with those that use it: the upsampled chroma used to go through memory.
-float unfused(float x, uint zero){
-    return asfloat(asuint(x) | zero);
-}
-
 // The luma of pixel i: from the uploaded integer plane rawLuma, converted as convertToFloatPlane would (the float
-// went through memory, so it goes through unfused()), or from the float plane luma when rawLuma is null.
+// went through memory, so it goes through opaque()), or from the float plane luma when rawLuma is null.
 float lumaAt(float* luma, uint8_t* rawLuma, int rawLumaFormat, float rawLumaScale, int64_t i, int64_t width, uint zero){
     if (rawLuma == nullptr) return luma[i];
-    return unfused(rawLumaSample(rawLuma, (uint64_t)i, (uint64_t)width, rawLumaFormat, rawLumaScale), zero);
+    return opaque(rawLumaSample(rawLuma, (uint64_t)i, (uint64_t)width, rawLumaFormat, rawLumaScale), zero);
 }
 
 // YUVToLinRGB with the chroma's vertical upsampling done for each pixel instead of in a pass of its own: the
@@ -214,7 +209,9 @@ void YUVToLinRGBUpsampled(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : S
     if (x >= width) return;
     const int64_t i = r*width + x;
 
-    float3 val = {lumaAt(p0, rawLuma, rawLumaFormat, rawLumaScale, i, width, zero), unfused(upsampledChroma(chroma1, x, r, width, height, verticalMode), zero), unfused(upsampledChroma(chroma2, x, r, width, height, verticalMode), zero)};
+    // the upsampled chroma used to go through memory: opaque() keeps the compiler from fusing the operations
+    // that produce it with those that use it
+    float3 val = {lumaAt(p0, rawLuma, rawLumaFormat, rawLumaScale, i, width, zero), opaque(upsampledChroma(chroma1, x, r, width, height, verticalMode), zero), opaque(upsampledChroma(chroma2, x, r, width, height, verticalMode), zero)};
 
     val = inverseMatrixNCL(val, matrix);
     val = inverseTransfer(val, transfer, libjxlArithmetic != 0);

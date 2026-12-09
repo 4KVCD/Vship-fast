@@ -2,6 +2,7 @@ import "../../gpuColorToLinear/shaders/vshipColorModule";
 import "../../gpuColorToLinear/shaders/primaries";
 import "../../gpuColorToLinear/shaders/inverseTransferModule";
 import "../../gpuColorToLinear/shaders/YUVToLinRGB";
+import "../../util/shaders/exactMathModule";
 
 float3 xyz_to_LMS2006(float3 a){
     float3 out;
@@ -69,12 +70,12 @@ void yuvToDKL(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID, u
     if (x >= width) return;
     const int64_t i = r*width + x;
 
-    float3 val = {lumaAt(luma, rawLuma, rawLumaFormat, rawLumaScale, i, width, zero), unfused(upsampledChroma(chroma1, x, r, width, height, verticalMode), zero), unfused(upsampledChroma(chroma2, x, r, width, height, verticalMode), zero)};
+    float3 val = {lumaAt(luma, rawLuma, rawLumaFormat, rawLumaScale, i, width, zero), opaque(upsampledChroma(chroma1, x, r, width, height, verticalMode), zero), opaque(upsampledChroma(chroma2, x, r, width, height, verticalMode), zero)};
     val = inverseMatrixNCL(val, matrix);
     val = inverseTransfer(val, transfer, libjxlArithmetic != 0);
     val = inverseMatrixCL(val, matrix);
 
-    float3 v = {unfused(val.x, zero), unfused(val.y, zero), unfused(val.z, zero)};
+    float3 v = {opaque(val.x, zero), opaque(val.y, zero), opaque(val.z, zero)};
     [ForceUnroll]
     for (int c = 0; c < 3; c++){
         v[c] = (pq != 0) ? displayEncodePQ(v[c], Y_peak, Y_black, Y_refl, exposure) : displayEncodeBT709(v[c], Y_peak, Y_black, Y_refl, exposure);

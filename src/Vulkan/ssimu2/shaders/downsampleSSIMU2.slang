@@ -3,6 +3,7 @@ import "../../gpuColorToLinear/shaders/vshipColorModule";
 import "../../gpuColorToLinear/shaders/primaries";
 import "../../gpuColorToLinear/shaders/inverseTransferModule";
 import "../../gpuColorToLinear/shaders/YUVToLinRGB";
+import "../../util/shaders/exactMathModule";
 
 // Halves linear RGB like libjxl's Downsample (each output the mean of a 2x2 block, the last row and column
 // repeated) and converts the source scale to positive XYB in place, the smaller scale too when lastScale is set.
@@ -55,22 +56,23 @@ void downsample(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID,
     }
 }
 
-float3 unfused3(float3 v, uint zero){
-    return float3(unfused(v.x, zero), unfused(v.y, zero), unfused(v.z, zero));
+// opaque() of each component
+float3 opaque3(float3 v, uint zero){
+    return float3(opaque(v.x, zero), opaque(v.y, zero), opaque(v.z, zero));
 }
 
 // The pixel (x, y) of the image in linear RGB, as YUVToLinRGBUpsampled computes it from the luma (lumaAt) and the
 // horizontally upsampled chroma (Converter::placeChromaForPixelConversion), then converted to the destination
 // primaries when toPrimaries is set, as primariesToPrimaries does. Each step's result went through memory, so it
-// goes through unfused() and the compiler cannot combine the steps' arithmetic.
+// goes through opaque() and the compiler cannot combine the steps' arithmetic.
 float3 linearRGB(float* luma, uint8_t* rawLuma, int rawLumaFormat, float rawLumaScale, float* chroma1, float* chroma2, int64_t x, int64_t y, int64_t width, int64_t height, int verticalMode, Vship_YUVMatrix_t matrix, Vship_TransferFunction_t transfer, int libjxlArithmetic, int toPrimaries, Vship_Primaries_t primariesSource, Vship_Primaries_t primariesDestination, uint zero){
     const int64_t i = y*width + x;
-    float3 val = {lumaAt(luma, rawLuma, rawLumaFormat, rawLumaScale, i, width, zero), unfused(upsampledChroma(chroma1, x, y, width, height, verticalMode), zero), unfused(upsampledChroma(chroma2, x, y, width, height, verticalMode), zero)};
+    float3 val = {lumaAt(luma, rawLuma, rawLumaFormat, rawLumaScale, i, width, zero), opaque(upsampledChroma(chroma1, x, y, width, height, verticalMode), zero), opaque(upsampledChroma(chroma2, x, y, width, height, verticalMode), zero)};
     val = inverseMatrixNCL(val, matrix);
     val = inverseTransfer(val, transfer, libjxlArithmetic != 0);
     val = inverseMatrixCL(val, matrix);
-    val = unfused3(val, zero);
-    if (toPrimaries != 0) val = unfused3(primariesToPrimaries_impl(val, primariesSource, primariesDestination), zero);
+    val = opaque3(val, zero);
+    if (toPrimaries != 0) val = opaque3(primariesToPrimaries_impl(val, primariesSource, primariesDestination), zero);
     return val;
 }
 
@@ -117,7 +119,7 @@ void storeXYB(float* p0, float* p1, float* p2, int64_t index, float3 xyb){
 // converts PYRAMID_TILE/ROWS pixels of scale 0 (yuvToPyramidBody; a wave a row, so that the loads and stores are
 // coalesced) and puts their linear RGB in shared memory, from which each smaller scale is made from the one above
 // it. Every value is computed with downsample's arithmetic, and the values that went through memory go through
-// unfused(). p0..p2 get the scales one after the other (scalesOf); luma and chroma1/chroma2 may be p0 and p1/p2, as
+// opaque(). p0..p2 get the scales one after the other (scalesOf); luma and chroma1/chroma2 may be p0 and p1/p2, as
 // each pixel of scale 0 is read and then written by the same thread only.
 static const int PYRAMID_TILE = 32; // scale 0 pixels per side of a tile
 // the linear RGB of the tile at scale 0 (one array per channel), then of the scale being halved
@@ -185,7 +187,7 @@ void yuvToPyramidBody<let ROWS : int>(uint3 threadIdx, uint3 blockIdx, float* lu
             // scales 1 to 4 went through memory, to be halved and converted by the next downsample; scale 5 was
             // converted by its own downsample (lastScale), straight from the mean
             if (k < 5){
-                mean = unfused3(mean, zero);
+                mean = opaque3(mean, zero);
                 setTilePixel(ty*PYRAMID_TILE + tx, mean);
             }
             storeXYB(p0, p1, p2, scales.offset[k] + yk*scales.width[k] + xk, rgb_to_positive_xyb_d(mean, zero));
