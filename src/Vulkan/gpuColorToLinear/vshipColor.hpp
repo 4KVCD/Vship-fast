@@ -36,6 +36,13 @@ size_t getTempMemoryNeeded(Vship_Colorspace_t source_colorspace){
     return sizeof(float)*maxWidth*maxHeight*maxplaneBuffer;
 }
 
+//The upload's planes (16-byte aligned for the conversion kernel's reads), and the pinned and staging copies
+//placeUpload makes of them, each start on a multiple of uploadAlignment bytes
+constexpr size_t uploadAlignment = 16;
+constexpr size_t alignUp(size_t bytes){
+    return (bytes + uploadAlignment - 1)/uploadAlignment*uploadAlignment;
+}
+
 //you will call placeToGPU to fill a new fresh buffer each frame to send to gpu because we can't prerecord that one
 //first call init to initialize it, then call placeConvert to add kernels into the buffer
 class Converter{
@@ -55,7 +62,6 @@ class Converter{
     VkDeviceAddress intermediatePlanes[3]; //can be either newly allocated or copy of outPlanes
     VkDeviceAddress uploadedPlanes[3]; //the input planes as copied by placeUpload, and their line sizes
     int64_t uploadedLineSize[3];
-    size_t uploadedSize = 0;
     //The upload's layout, the same for every frame so that kernels recorded once can read it: each plane's rows
     //packed one after the other from uploadOffset[i] of the upload buffer, 16-byte aligned for the conversion
     //kernel's reads.
@@ -74,14 +80,17 @@ class Converter{
         return (i == 0) ? height : ((height-1) >> source_colorspace.subsampling.subh)+1;
     }
     void initUploadLayout(){
-        const size_t alignment = 16;
         const uint byteSize = bytesizeSample(source_colorspace.sample);
         uploadBytes = 0;
         for (uint i = 0; i < 3; i++){
             uploadLineSize[i] = byteSize*planeWidth(i);
             uploadOffset[i] = uploadBytes;
-            uploadBytes += (uploadLineSize[i]*planeHeight(i) + alignment - 1)/alignment*alignment;
+            uploadBytes += alignUp(uploadLineSize[i]*planeHeight(i));
         }
+    }
+    //Whether the chroma planes are smaller than the luma
+    bool isChromaSubsampled(){
+        return source_colorspace.subsampling.subw != 0 || source_colorspace.subsampling.subh != 0;
     }
     //Where placeChromaForPixelConversion puts the upsampled chroma in its temp: after the upload when the luma is read
     //from it (readsRawLuma).
@@ -197,56 +206,70 @@ public:
     //the device's upload queue. placeToFloat converts them afterwards. The copies go to
     //tempDevice when they fit in getTempMemoryNeeded(), else to a lazily allocated buffer.
     void placeUpload(VkCommandBuffer uploadCmd, const uint8_t* inp[3], const int64_t lineSize[3], VkDeviceAddress tempDevice){
-        //each plane as the caller lays it out (its last line without padding), copied to pinned memory in one piece
-        //unless it is there already, then in one piece to the GPU: into the upload's layout when its lines are not
-        //padded, else into the staging area after it (placeToFloat packs the rows)
-        const size_t alignment = 16;
-        size_t inputBytes[3];
-        size_t pinnedBytes = 0;
-        size_t stagingBytes = 0;
-        bool isHostAllocated = true;
-        for (uint i = 0; i < 3; i++){
-            inputBytes[i] = lineSize[i]*(planeHeight(i) - 1) + uploadLineSize[i];
-            pinnedBytes += (inputBytes[i] + alignment - 1)/alignment*alignment;
-            if (lineSize[i] != uploadLineSize[i]) stagingBytes += (inputBytes[i] + alignment - 1)/alignment*alignment;
-            if (!deviceHelper->device.isHostAllocated(inp[i])){
-                isHostAllocated = false;
-            }
-        }
+        const UploadSizes sizes = planUploadSizes(lineSize);
         const VkDeviceAddress uploadBuffer = (uploadBytes <= getTempMemoryNeeded()) ? tempDevice : getLazyDevice(uploadBytes);
         //the staging area: in temp after what the conversion keeps there, else in a buffer of its own
         const size_t stagingOffset = uploadBytes + (readsRawLuma() ? chromaTempBytes() : 0);
         VkDeviceAddress staging = 0;
-        if (stagingBytes != 0){
-            staging = (uploadBuffer == tempDevice && stagingOffset + stagingBytes <= getTempMemoryNeeded()) ? tempDevice + stagingOffset : getLazyStaging(stagingBytes);
+        if (sizes.staging != 0){
+            staging = (uploadBuffer == tempDevice && stagingOffset + sizes.staging <= getTempMemoryNeeded()) ? tempDevice + stagingOffset : getLazyStaging(sizes.staging);
         }
-
+        //all three through pinned memory unless the GPU can read each where it is
         const uint8_t* src[3] = {inp[0], inp[1], inp[2]};
-        if (!isHostAllocated){
-            uint8_t* lazyPinned = getLazyPinned(pinnedBytes);
-            size_t offsetPinned = 0;
-            for (uint i = 0; i < 3; i++){
-                src[i] = lazyPinned+offsetPinned;
-                memcpy(lazyPinned+offsetPinned, inp[i], inputBytes[i]);
-                offsetPinned += (inputBytes[i] + alignment - 1)/alignment*alignment;
-            }
+        if (!allHostAllocated(inp)) copyToPinned(inp, sizes, src);
+        recordPlaneCopies(uploadCmd, src, lineSize, sizes, uploadBuffer, staging);
+    }
+    //placeUpload's sizes: each plane as the caller lays it out (its last line without padding), which is copied in one
+    //piece, the pinned memory those copies take when they go through it, and the staging area of the planes with
+    //padded lines
+    struct UploadSizes{
+        size_t input[3];
+        size_t pinned = 0;
+        size_t staging = 0;
+    };
+    UploadSizes planUploadSizes(const int64_t lineSize[3]){
+        UploadSizes sizes;
+        for (uint i = 0; i < 3; i++){
+            sizes.input[i] = lineSize[i]*(planeHeight(i) - 1) + uploadLineSize[i];
+            sizes.pinned += alignUp(sizes.input[i]);
+            if (lineSize[i] != uploadLineSize[i]) sizes.staging += alignUp(sizes.input[i]);
         }
-        //src contains our data, always host allocated
+        return sizes;
+    }
+    //Whether the GPU can read the planes where they are (pinned memory of this device)
+    bool allHostAllocated(const uint8_t* inp[3]){
+        for (uint i = 0; i < 3; i++){
+            if (!deviceHelper->device.isHostAllocated(inp[i])) return false;
+        }
+        return true;
+    }
+    //Copies the planes to the lazily allocated pinned memory, one after the other, and points src at the copies
+    void copyToPinned(const uint8_t* inp[3], const UploadSizes& sizes, const uint8_t* src[3]){
+        uint8_t* pinned = getLazyPinned(sizes.pinned);
+        size_t offset = 0;
+        for (uint i = 0; i < 3; i++){
+            src[i] = pinned + offset;
+            memcpy(pinned + offset, inp[i], sizes.input[i]);
+            offset += alignUp(sizes.input[i]);
+        }
+    }
+    //Records the copies of the planes src (memory the GPU can read) in one piece each: into the upload's layout in
+    //uploadBuffer when their lines are not padded, else into the staging area (placeToFloat packs the rows)
+    void recordPlaneCopies(VkCommandBuffer uploadCmd, const uint8_t* src[3], const int64_t lineSize[3], const UploadSizes& sizes, VkDeviceAddress uploadBuffer, VkDeviceAddress staging){
         size_t offsetStaging = 0;
         for (uint i = 0; i < 3; i++){
             uploadedPlanes[i] = uploadBuffer + uploadOffset[i];
             uploadedLineSize[i] = uploadLineSize[i];
             if (lineSize[i] == uploadLineSize[i]){
                 stagedPlanes[i] = 0;
-                deviceHelper->device.memCpyHtoD(uploadCmd, uploadedPlanes[i], src[i], inputBytes[i]);
+                deviceHelper->device.memCpyHtoD(uploadCmd, uploadedPlanes[i], src[i], sizes.input[i]);
             } else {
                 stagedPlanes[i] = staging + offsetStaging;
                 stagedLineSize[i] = lineSize[i];
-                deviceHelper->device.memCpyHtoD(uploadCmd, stagedPlanes[i], src[i], inputBytes[i]);
-                offsetStaging += (inputBytes[i] + alignment - 1)/alignment*alignment;
+                deviceHelper->device.memCpyHtoD(uploadCmd, stagedPlanes[i], src[i], sizes.input[i]);
+                offsetStaging += alignUp(sizes.input[i]);
             }
         }
-        uploadedSize = uploadBytes;
     }
     //placeUpload for planes already in this device's memory (inp: the planes' device addresses, in memory
     //mallocExportedDevice made, which another API on the GPU wrote before this frame is submitted). The planes the
@@ -256,7 +279,7 @@ public:
     void placeDeviceInput(VkCommandBuffer uploadCmd, const uint8_t* inp[3], const int64_t lineSize[3], VkDeviceAddress tempDevice){
         for (uint i = 0; i < 3; i++){
             const VkDeviceAddress plane = (VkDeviceAddress)(uintptr_t)inp[i];
-            if (lineSize[i] != uploadLineSize[i] || plane % 16 != 0) throw VshipError(NotSupported, __FILE__, __LINE__, "frames in GPU memory need packed lines and 16-byte aligned planes");
+            if (lineSize[i] != uploadLineSize[i] || plane % uploadAlignment != 0) throw VshipError(NotSupported, __FILE__, __LINE__, "frames in GPU memory need packed lines and 16-byte aligned planes");
             uploadedPlanes[i] = plane;
             uploadedLineSize[i] = uploadLineSize[i];
             stagedPlanes[i] = 0;
@@ -267,7 +290,6 @@ public:
             uploadedPlanes[0] = tempDevice + uploadOffset[0];
             deviceHelper->device.memCpyDtoD(uploadCmd, uploadedPlanes[0], plane, uploadLineSize[0]*planeHeight(0));
         }
-        uploadedSize = 0;  //the planes need not be in one buffer: placeToFloat's barriers are per plane
     }
     //placeUpload, or placeDeviceInput for planes in GPU memory (onDevice)
     void placeInput(VkCommandBuffer uploadCmd, const uint8_t* inp[3], const int64_t lineSize[3], VkDeviceAddress tempDevice, bool onDevice){
@@ -304,38 +326,11 @@ public:
         }
         deviceHelper->device.placeMemoryBarriers(cmdbuff, barriers);
     }
-    //placeUpload and placeToFloat in the same command buffer
-    void placeToGPUBuffer(VkCommandBuffer cmdbuff, const uint8_t* inp[3], const int64_t lineSize[3], VkDeviceAddress tempDevice){
-        placeUpload(cmdbuff, inp, lineSize, tempDevice);
-        deviceHelper->device.placeMemoryBarriers(cmdbuff, {{uploadedPlanes[0], uploadedSize, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT}});
-        placeToFloat(cmdbuff);
-    }
     bool workConvertInPlace(){
         return !isResized && !isCropped;
     }
-    //The conversion of the luma plane (luma) and the chroma (chroma1, chroma2: full width, chromaHeight rows,
-    //verticalMode from chromaVerticalMode) to linear RGB that YUVToLinRGBUpsampled does for each pixel
-    struct PixelConversion{
-        //the luma: a float plane, or (rawLuma not 0) the uploaded integer plane, which the kernel converts as
-        //convertToFloatPlane would (rawLumaSample in shaders/anyDepthToFloat.slang); lumaBytes is the plane's size
-        VkDeviceAddress luma;
-        VkDeviceAddress rawLuma;
-        int rawLumaFormat;
-        float rawLumaScale;
-        size_t lumaBytes;
-        VkDeviceAddress chroma1;
-        VkDeviceAddress chroma2;
-        int64_t chromaHeight;
-        int verticalMode;
-        Vship_YUVMatrix_t matrix;
-        Vship_TransferFunction_t transfer;
-        bool libjxlArithmetic;
-        //then, when toPrimaries, primariesToPrimaries from primariesSource to primariesDestination, as placeConvert
-        //does for the converter's destination
-        bool toPrimaries;
-        Vship_Primaries_t primariesSource;
-        Vship_Primaries_t primariesDestination;
-    };
+    //what placeChromaForPixelConversion prepares (declared in YUVToLinRGB.hpp, beside placeYUVToLinRGBUpsampled)
+    using PixelConversion = VshipColorConvert::PixelConversion;
     //The primaries placeConvert converts the linear RGB to for the destination; false when it keeps the source's.
     bool destinationPrimaries(Vship_Primaries_t& primaries){
         switch(destination){
@@ -365,9 +360,7 @@ public:
     }
     //The bytes of the horizontally upsampled chroma placeChromaForPixelConversion writes into its temp
     size_t chromaTempBytes(){
-        const Vship_ChromaSubsample_t subsampling = source_colorspace.subsampling;
-        const bool subsampled = (subsampling.subw != 0 || subsampling.subh != 0);
-        return subsampled ? 2*sizeof(float)*width*planeHeight(1) : 0;
+        return isChromaSubsampled() ? 2*sizeof(float)*width*planeHeight(1) : 0;
     }
     //Prepares the chroma (its horizontal upsampling into temp) for a kernel that converts each pixel to linear RGB as
     //YUVToLinRGBUpsampled does, and fills conversion. Returns false, placing nothing, when the input is linear RGB
@@ -378,7 +371,7 @@ public:
         const int verticalMode = chromaVerticalMode(source_colorspace.chromaLocation, subsampling.subh);
         const VkDeviceAddress chromaTemp = temp + chromaTempOffset();
         if (placeChromaUpsampleHorizontal(deviceHelper, cmdbuff, chromaTemp, intermediatePlanes, width, height, source_colorspace.chromaLocation, subsampling) != 0) throw VshipError(NotSupported, __FILE__, __LINE__, "the given chroma subsampling is not supported");
-        const bool subsampled = (subsampling.subw != 0 || subsampling.subh != 0);
+        const bool subsampled = isChromaSubsampled();
         if (readsRawLuma()){
             //temp is the upload buffer placeUpload was given
             conversion.luma = 0;
@@ -393,7 +386,7 @@ public:
             conversion.rawLumaScale = 0.f;
             conversion.lumaBytes = sizeof(float)*width*height;
         }
-        conversion.chromaHeight = ((height-1) >> subsampling.subh)+1;
+        conversion.chromaHeight = planeHeight(1);
         conversion.chroma1 = subsampled ? chromaTemp : intermediatePlanes[1];
         conversion.chroma2 = subsampled ? chromaTemp+sizeof(float)*width*conversion.chromaHeight : intermediatePlanes[2];
         conversion.verticalMode = verticalMode;
@@ -415,7 +408,7 @@ public:
         PixelConversion conversion;
         if (placeChromaForPixelConversion(cmdbuff, temp, conversion)){
             //the chroma's vertical upsampling within the conversion to linear RGB
-            placeYUVToLinRGBUpsampled(deviceHelper, cmdbuff, intermediatePlanes[0], intermediatePlanes[1], intermediatePlanes[2], conversion.chroma1, conversion.chroma2, width, height, conversion.chromaHeight, conversion.verticalMode, conversion.matrix, conversion.transfer, conversion.libjxlArithmetic, conversion.rawLuma, conversion.rawLumaFormat, conversion.rawLumaScale, conversion.lumaBytes);
+            placeYUVToLinRGBUpsampled(deviceHelper, cmdbuff, intermediatePlanes[0], intermediatePlanes[1], intermediatePlanes[2], conversion, width, height);
         } else {
             const Vship_ChromaSubsample_t subsampling = source_colorspace.subsampling;
             if (placeChromaUpsample(deviceHelper, cmdbuff, temp, intermediatePlanes, width, height, source_colorspace.chromaLocation, subsampling) != 0) throw VshipError(NotSupported, __FILE__, __LINE__, "the given chroma subsampling is not supported");
@@ -446,6 +439,37 @@ public:
                 placeResizePlane(deviceHelper, cmdbuff, fin, interm, base, source_colorspace.width, source_colorspace.height, source_colorspace.target_width, source_colorspace.target_height);
             }
         }
+    }
+};
+
+//A metric handler's copies of its two input frames to the GPU each frame, on the device's upload queue (a transfer
+//queue where there is one): their command buffer, and the semaphore it signals for the compute work
+//(executeUploadThenBuffers)
+class FrameUpload{
+    VshipDeviceHelper* deviceHelper = nullptr;
+    VkCommandPoolManager* pool = nullptr;
+public:
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    void init(VshipDeviceHelper* deviceHelper){
+        this->deviceHelper = deviceHelper;
+        pool = deviceHelper->device.createUploadCmdPool(1);
+        semaphore = deviceHelper->device.createSemaphores();
+    }
+    void destroy(){
+        delete pool;
+        deviceHelper->device.destroySemaphores(semaphore);
+    }
+    //Records the frames' copies: srcp1's for converter1, in temp, and srcp2's for converter2, in temp after
+    //converter1's temp memory. onDevice: bit 0, srcp1's planes are device addresses (Converter::placeDeviceInput);
+    //bit 1, srcp2's.
+    VkCommandBuffer record(Converter& converter1, Converter& converter2, VkDeviceAddress temp, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3], int onDevice){
+        VkCommandBuffer uploadCmd = pool->primaryCommandBuffers[0];
+        resetCmdBuffer(uploadCmd);
+        beginCmdBuffer(uploadCmd);
+        converter1.placeInput(uploadCmd, srcp1, lineSize, temp, onDevice & 1);
+        converter2.placeInput(uploadCmd, srcp2, lineSize2, temp + converter1.getTempMemoryNeeded(), onDevice & 2);
+        endCmdBuffer(uploadCmd);
+        return uploadCmd;
     }
 };
 

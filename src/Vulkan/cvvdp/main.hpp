@@ -195,8 +195,7 @@ class CVVDPComputingImplementation{
 
     VshipDeviceHelper* deviceHelper;
     VkCommandPoolManager* commandPool; //contains 4 buffers -> preprocess, runtime frame To Gpu, runtime metric process, runtime distmap
-    VkCommandPoolManager* uploadPool; //one buffer for the copies of the input frames
-    VkSemaphore uploadSemaphore;
+    VshipColorConvert::FrameUpload frameUpload;
     VkDeviceAddress mem_d;
     VkDeviceAddress converterTempMemory;
     FenceManager* fence;
@@ -226,7 +225,7 @@ public:
         ref_colorspace = source_colorspace;
         dis_colorspace = source_colorspace2;
         commandPool = deviceHelper->device.createCmdPool(4, 0);
-        uploadPool = deviceHelper->device.createUploadCmdPool(1);
+        frameUpload.init(deviceHelper);
         auto& cmdBuffs = commandPool->primaryCommandBuffers;
         this->source_width = VshipColorConvert::getColorspaceWidth(source_colorspace);
         this->source_height = VshipColorConvert::getColorspaceHeight(source_colorspace);
@@ -273,7 +272,6 @@ public:
         semaphores.resize(2);
         semaphores[0] = deviceHelper->device.createSemaphores();
         semaphores[1] = deviceHelper->device.createSemaphores();
-        uploadSemaphore = deviceHelper->device.createSemaphores();
 
         //here we define the final destination of our color converted frames
         converter1.init(source_colorspace, VshipColorConvert::linRGB, deviceHelper, src1_d);
@@ -324,11 +322,10 @@ public:
         converter2.destroy();
         delete model;
         delete commandPool;
-        delete uploadPool;
+        frameUpload.destroy();
         delete fence;
         deviceHelper->device.destroySemaphores(semaphores[0]);
         deviceHelper->device.destroySemaphores(semaphores[1]);
-        deviceHelper->device.destroySemaphores(uploadSemaphore);
         deviceHelper->device.freeDevice(mem_d);
         if (outputCPU != NULL) deviceHelper->device.freeHost((void*)outputCPU);
         deviceHelper->device.freeHost((void*)outputScoresCPU);
@@ -336,14 +333,7 @@ public:
     //records the copies of the two frames to the GPU, for the upload queue: placeLoadImageToRing's conversion uses them
     //onDevice: bit 0, srcp1's planes are device addresses (Converter::placeDeviceInput); bit 1, srcp2's
     VkCommandBuffer recordUpload(const uint8_t *srcp1[3], const uint8_t *srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3], int onDevice){
-        VkCommandBuffer uploadCmd = uploadPool->primaryCommandBuffers[0];
-        resetCmdBuffer(uploadCmd);
-        beginCmdBuffer(uploadCmd);
-        size_t tempSizeConverter1 = converter1.getTempMemoryNeeded();
-        converter1.placeInput(uploadCmd, srcp1, lineSize, converterTempMemory, onDevice & 1);
-        converter2.placeInput(uploadCmd, srcp2, lineSize2, converterTempMemory+tempSizeConverter1, onDevice & 2);
-        endCmdBuffer(uploadCmd);
-        return uploadCmd;
+        return frameUpload.record(converter1, converter2, converterTempMemory, srcp1, srcp2, lineSize, lineSize2, onDevice);
     }
     void placeLoadImageToRing(VkCommandBuffer cmdBuff){
         VkDeviceAddress src1_d[3] = {mem_d, mem_d+sizeof(float)*source_width*source_height, mem_d+sizeof(float)*2*source_width*source_height};
@@ -446,7 +436,7 @@ public:
         endCmdBuffer(cmdBuffs[1]);
 
         //now we can execute cmdBuffs1 after the upload
-        deviceHelper->device.executeUploadThenBuffers(uploadCmd, uploadSemaphore, cmdBuffs.data()+1, semaphores.data(), 1, fence);
+        deviceHelper->device.executeUploadThenBuffers(uploadCmd, frameUpload.semaphore, cmdBuffs.data()+1, semaphores.data(), 1, fence);
         //then we have nothing else to do that wait
         fence->synchronize();
     }
@@ -479,7 +469,7 @@ public:
         }
 
         //now we can execute cmdBuffs1, 2 and eventually 3 but synchronized by semaphores
-        deviceHelper->device.executeUploadThenBuffers(uploadCmd, uploadSemaphore, cmdBuffs.data()+1, semaphores.data(), (dstp != NULL) ? 3 : 2, fence);
+        deviceHelper->device.executeUploadThenBuffers(uploadCmd, frameUpload.semaphore, cmdBuffs.data()+1, semaphores.data(), (dstp != NULL) ? 3 : 2, fence);
         //then we have nothing else to do that wait
         fence->synchronize();
         //output should be in outputCPU

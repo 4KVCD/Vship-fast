@@ -462,6 +462,25 @@ class VkDeviceManager{
         if (res == 0) THROW_ERROR("Adress of Buffer is NULL!");
         return res;
     }
+    //64-bit floats when the GPU has them (hasFloat64, and shaderFloat64 in features): the kernels that compute in
+    //double like libjxl (Butteraugli's mask and Malta weights, its scales' mix) then use their double version, the
+    //others their float approximation
+    void enableFloat64IfSupported(VkPhysicalDevice& physicalDevice, VkPhysicalDeviceFeatures2& features){
+        VkPhysicalDeviceFeatures supported;
+        vkGetPhysicalDeviceFeatures(physicalDevice, &supported);
+        hasFloat64 = supported.shaderFloat64 == VK_TRUE;
+        features.features.shaderFloat64 = hasFloat64 ? VK_TRUE : VK_FALSE;
+    }
+    static bool hasDeviceExtension(VkPhysicalDevice& physicalDevice, const char* name){
+        uint32_t extensionCount = 0;
+        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, nullptr);
+        std::vector<VkExtensionProperties> extensions(extensionCount);
+        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, extensions.data());
+        for (const VkExtensionProperties& extension : extensions){
+            if (strcmp(extension.extensionName, name) == 0) return true;
+        }
+        return false;
+    }
     void createLogicalDevice(VkPhysicalDevice& physicalDevice){
         const float queuePriority = 1.f;
         VkDeviceQueueCreateInfo queueCreateInfos[2] = {};
@@ -478,27 +497,15 @@ class VkDeviceManager{
         createInfo.pQueueCreateInfos = queueCreateInfos;
         createInfo.queueCreateInfoCount = transferFamily.has_value() ? 2 : 1;
 
-        //64-bit floats when the GPU has them: the kernels that compute in double like libjxl (Butteraugli's mask and
-        //Malta weights, its scales' mix) then use their double version, the others their float approximation
-        VkPhysicalDeviceFeatures supported;
-        vkGetPhysicalDeviceFeatures(physicalDevice, &supported);
-        hasFloat64 = supported.shaderFloat64 == VK_TRUE;
         VkPhysicalDeviceFeatures2 features = requiredFeatures;
-        features.features.shaderFloat64 = hasFloat64 ? VK_TRUE : VK_FALSE;
+        enableFloat64IfSupported(physicalDevice, features);
         createInfo.pNext = &features;
         createInfo.pEnabledFeatures = nullptr;
 
         //VK_KHR_external_memory_win32 where the driver has it, so that mallocExportedDevice can give memory to another
         //API on the GPU (a video decoder writing frames straight into it)
         const char* exportExtension = "VK_KHR_external_memory_win32";
-        uint32_t extensionCount = 0;
-        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, nullptr);
-        std::vector<VkExtensionProperties> extensions(extensionCount);
-        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, extensions.data());
-        bool canExport = false;
-        for (const VkExtensionProperties& extension : extensions){
-            if (strcmp(extension.extensionName, exportExtension) == 0) canExport = true;
-        }
+        const bool canExport = hasDeviceExtension(physicalDevice, exportExtension);
         if (canExport){
             createInfo.enabledExtensionCount = 1;
             createInfo.ppEnabledExtensionNames = &exportExtension;
@@ -539,18 +546,23 @@ class VkDeviceManager{
             THROW_ERROR("Failed to create Pipeline Layout");
         }
     }
+    //Buffers are used by both queue families when there is a transfer queue (the uploads run on it): bufferInfo then
+    //shares the buffer between them, naming them in families, which must outlive bufferInfo's use.
+    void shareAcrossQueueFamilies(VkBufferCreateInfo& bufferInfo, uint32_t families[2]){
+        if (!transferFamily.has_value()) return;
+        families[0] = queueFamily.indices.value();
+        families[1] = transferFamily.value();
+        bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bufferInfo.queueFamilyIndexCount = 2;
+        bufferInfo.pQueueFamilyIndices = families;
+    }
     std::pair<VkDeviceAddress, VmaAllocation> malloc(size_t size, VkBufferUsageFlags bufferFlags, VmaMemoryUsage vmaAllocationUsage, VkMemoryPropertyFlags allocationFlags, VmaAllocationCreateFlags allocInfoFlags){
         VkBufferCreateInfo bufferInfo = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
         bufferInfo.pNext = NULL;
         bufferInfo.size = size;
         bufferInfo.usage = bufferFlags | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        //buffers are used by both queue families when there is a transfer queue
-        const uint32_t families[2] = {queueFamily.indices.value(), transferFamily.value_or(0)};
-        if (transferFamily.has_value()){
-            bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
-            bufferInfo.queueFamilyIndexCount = 2;
-            bufferInfo.pQueueFamilyIndices = families;
-        }
+        uint32_t families[2];
+        shareAcrossQueueFamilies(bufferInfo, families);
  
         VmaAllocationCreateInfo allocInfo = {};
         allocInfo.usage = vmaAllocationUsage;
@@ -565,6 +577,56 @@ class VkDeviceManager{
         allocatorPerAdress.emplace(address, std::make_pair(allocation, buffer));
         allocatorPerAddressLock.unlock();
         return std::make_pair(address, allocation);
+    }
+    //mallocExportedDevice's steps: a buffer whose memory can be exported as an opaque Win32 handle, used by both queue
+    //families as malloc's buffers are
+    VkBuffer createExportableBuffer(size_t size){
+        VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+        external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};
+        bufferInfo.size = size;
+        bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        uint32_t families[2];
+        shareAcrossQueueFamilies(bufferInfo, families);
+        VkBuffer buffer;
+        if (vkCreateBuffer(device, &bufferInfo, nullptr, &buffer) != VK_SUCCESS) THROW_ERROR("Failed to create a shared buffer");
+        return buffer;
+    }
+    //the first device-local memory type of memoryTypeBits (a buffer's VkMemoryRequirements), -1 if none
+    int deviceLocalMemoryType(uint32_t memoryTypeBits){
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; i++){
+            if ((memoryTypeBits & (1u << i)) && (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return (int)i;
+        }
+        return -1;
+    }
+    //memory for buffer alone (a dedicated allocation: what the importer is told it is), exportable as an opaque Win32
+    //handle, with a device address; VK_NULL_HANDLE if it cannot be allocated
+    VkDeviceMemory allocateExportable(VkBuffer buffer, VkDeviceSize size, uint32_t memoryType){
+        VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        dedicated.buffer = buffer;
+        VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &dedicated};
+        exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &exportInfo};
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
+        allocate.allocationSize = size;
+        allocate.memoryTypeIndex = memoryType;
+        VkDeviceMemory memory;
+        if (vkAllocateMemory(device, &allocate, nullptr, &memory) != VK_SUCCESS) return VK_NULL_HANDLE;
+        return memory;
+    }
+    //memory's opaque Win32 handle (vkGetMemoryWin32HandleKHR) into *exported; false if the driver gives none
+    bool exportWin32Handle(VkDeviceMemory memory, void** exported){
+        //VkMemoryGetWin32HandleInfoKHR's layout, which vulkan_win32.h declares only beside windows.h
+        struct MemoryGetWin32HandleInfo{
+            VkStructureType sType;
+            const void* pNext;
+            VkDeviceMemory memory;
+            VkExternalMemoryHandleTypeFlagBits handleType;
+        };
+        using GetMemoryWin32Handle = VkResult (VKAPI_PTR*)(VkDevice, const MemoryGetWin32HandleInfo*, void**);
+        const MemoryGetWin32HandleInfo handleInfo{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR, nullptr, memory, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT};
+        return ((GetMemoryWin32Handle)getMemoryWin32Handle)(device, &handleInfo, exported) == VK_SUCCESS;
     }
     //no boundary check
     VkBuffer getMemoryBuffer(VkDeviceAddress address){
@@ -713,57 +775,21 @@ public:
     //*memoryType the type an importing Vulkan device allocates it as. Freed with freeDevice.
     VkDeviceAddress mallocExportedDevice(size_t size, void** handle, uint64_t* allocationBytes, uint32_t* memoryType){
         if (!exportsMemory()) THROW_ERROR("this GPU's driver cannot share memory with another API");
-        VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-        external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};
-        bufferInfo.size = size;
-        bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        //used by both queue families when there is a transfer queue, as malloc's buffers
-        const uint32_t families[2] = {queueFamily.indices.value(), transferFamily.value_or(0)};
-        if (transferFamily.has_value()){
-            bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
-            bufferInfo.queueFamilyIndexCount = 2;
-            bufferInfo.pQueueFamilyIndices = families;
-        }
-        VkBuffer buffer;
-        if (vkCreateBuffer(device, &bufferInfo, nullptr, &buffer) != VK_SUCCESS) THROW_ERROR("Failed to create a shared buffer");
+        VkBuffer buffer = createExportableBuffer(size);
         VkMemoryRequirements requirements;
         vkGetBufferMemoryRequirements(device, buffer, &requirements);
-        int type = -1;
-        for (uint32_t i = 0; i < memProps.memoryTypeCount && type < 0; i++){
-            if ((requirements.memoryTypeBits & (1u << i)) && (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) type = (int)i;
-        }
+        const int type = deviceLocalMemoryType(requirements.memoryTypeBits);
         if (type < 0){
             vkDestroyBuffer(device, buffer, nullptr);
             THROW_ERROR("No GPU memory type can be shared");
         }
-        //an allocation of this buffer alone (what the importer is told it is), with a device address
-        VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
-        dedicated.buffer = buffer;
-        VkExportMemoryAllocateInfo exportInfo{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &dedicated};
-        exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-        VkMemoryAllocateFlagsInfo flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, &exportInfo};
-        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
-        allocate.allocationSize = requirements.size;
-        allocate.memoryTypeIndex = (uint32_t)type;
-        VkDeviceMemory memory;
-        if (vkAllocateMemory(device, &allocate, nullptr, &memory) != VK_SUCCESS){
+        const VkDeviceMemory memory = allocateExportable(buffer, requirements.size, (uint32_t)type);
+        if (memory == VK_NULL_HANDLE){
             vkDestroyBuffer(device, buffer, nullptr);
             THROW_ERROR("Failed to allocate shared GPU memory");
         }
-        //VkMemoryGetWin32HandleInfoKHR's layout, which vulkan_win32.h declares only beside windows.h
-        struct MemoryGetWin32HandleInfo{
-            VkStructureType sType;
-            const void* pNext;
-            VkDeviceMemory memory;
-            VkExternalMemoryHandleTypeFlagBits handleType;
-        };
-        using GetMemoryWin32Handle = VkResult (VKAPI_PTR*)(VkDevice, const MemoryGetWin32HandleInfo*, void**);
-        const MemoryGetWin32HandleInfo handleInfo{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR, nullptr, memory, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT};
         void* exported = nullptr;
-        if (vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS
-            || ((GetMemoryWin32Handle)getMemoryWin32Handle)(device, &handleInfo, &exported) != VK_SUCCESS){
+        if (vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS || !exportWin32Handle(memory, &exported)){
             vkDestroyBuffer(device, buffer, nullptr);
             vkFreeMemory(device, memory, nullptr);
             THROW_ERROR("Failed to share GPU memory");
@@ -1004,12 +1030,8 @@ public:
         createInfo.pCommandBufferInfos = &cmdBufferInfo;
 
         VSHIP_PROFILE_SUBMITTED(&cmdbuff, 1, fence->fence);
-        queueLock.lock();
-        if (vkQueueSubmit2(queue, 1, &createInfo, fence->fence) != VK_SUCCESS) {
-            queueLock.unlock();
-            THROW_ERROR("Failed to Submit commandBuffer to queue");
-        }
-        queueLock.unlock();
+        std::lock_guard<std::mutex> guard(queueLock);
+        if (vkQueueSubmit2(queue, 1, &createInfo, fence->fence) != VK_SUCCESS) THROW_ERROR("Failed to Submit commandBuffer to queue");
     }
     //execute all given cmdbuffs in order with the provided numBuff-1 semaphores
     void executeBuffers(VkCommandBuffer* cmdbuffs, VkSemaphore* semaphores, uint numBuff, FenceManager* fence){
@@ -1029,13 +1051,10 @@ public:
         uploadSubmit.signalSemaphoreInfoCount = 1;
         uploadSubmit.pSignalSemaphoreInfos = &uploadedInfo;
 
-        std::mutex& lock = transferFamily.has_value() ? uploadQueueLock : queueLock;
-        lock.lock();
-        if (vkQueueSubmit2(uploadQueue, 1, &uploadSubmit, VK_NULL_HANDLE) != VK_SUCCESS) {
-            lock.unlock();
-            THROW_ERROR("Failed to Submit commandBuffer to queue");
+        {
+            std::lock_guard<std::mutex> guard(transferFamily.has_value() ? uploadQueueLock : queueLock);
+            if (vkQueueSubmit2(uploadQueue, 1, &uploadSubmit, VK_NULL_HANDLE) != VK_SUCCESS) THROW_ERROR("Failed to Submit commandBuffer to queue");
         }
-        lock.unlock();
         submitChain(cmdbuffs, semaphores, numBuff, fence, &uploadedInfo);
     }
     //cmdbuffs in order on the compute queue, linked by the numBuff-1 semaphores; the first waits for firstWait if any
@@ -1072,12 +1091,8 @@ public:
         }
 
         VSHIP_PROFILE_SUBMITTED(cmdbuffs, numBuff, fence->fence);
-        queueLock.lock();
-        if (vkQueueSubmit2(queue, numBuff, createInfos.data(), fence->fence) != VK_SUCCESS) {
-            queueLock.unlock();
-            THROW_ERROR("Failed to Submit commandBuffer to queue");
-        }
-        queueLock.unlock();
+        std::lock_guard<std::mutex> guard(queueLock);
+        if (vkQueueSubmit2(queue, numBuff, createInfos.data(), fence->fence) != VK_SUCCESS) THROW_ERROR("Failed to Submit commandBuffer to queue");
     }
     ~VkDeviceManager(){
 #ifndef _WIN32

@@ -53,8 +53,7 @@ class SSIMU2ComputingImplementation{
 
     VshipDeviceHelper* deviceHelper;
     VkCommandPoolManager* commandPool; //contains 3 buffers -> preprocess, runtime frame To Gpu, runtime ssimu2 process
-    VkCommandPoolManager* uploadPool; //one buffer for the copies of the input frames
-    VkSemaphore uploadSemaphore;
+    VshipColorConvert::FrameUpload frameUpload;
     VkDeviceAddress mem_d;
     VkDeviceAddress converterTempMemory;
     FenceManager* fence;
@@ -64,7 +63,7 @@ public:
     void init(Vship_Colorspace_t source_colorspace, Vship_Colorspace_t source_colorspace2, int gpu_id){
         this->deviceHelper = getGlobalVulkanInstance().get(gpu_id);
         commandPool = deviceHelper->device.createCmdPool(3, 0);
-        uploadPool = deviceHelper->device.createUploadCmdPool(1);
+        frameUpload.init(deviceHelper);
         auto& cmdBuffs = commandPool->primaryCommandBuffers;
         this->width = VshipColorConvert::getColorspaceWidth(source_colorspace);
         this->height = VshipColorConvert::getColorspaceHeight(source_colorspace);
@@ -83,7 +82,6 @@ public:
 
         fence = deviceHelper->device.createFence();
         semaphore = deviceHelper->device.createSemaphores();
-        uploadSemaphore = deviceHelper->device.createSemaphores();
 
         //here we define the final destination of our color converted frames
         //libjxl's input arithmetic: libjxl is the reference of this metric
@@ -122,10 +120,9 @@ public:
         converter1.destroy();
         converter2.destroy();
         delete commandPool;
-        delete uploadPool;
+        frameUpload.destroy();
         delete fence;
         deviceHelper->device.destroySemaphores(semaphore);
-        deviceHelper->device.destroySemaphores(uploadSemaphore);
         deviceHelper->device.freeDevice(mem_d);
         deviceHelper->device.freeDevice(converterTempMemory);
         deviceHelper->device.freeHost((void*)sumsCPU);
@@ -135,13 +132,7 @@ public:
         auto& cmdBuffs = commandPool->primaryCommandBuffers;
 
         //copies to the GPU on the upload queue, conversion to float at the start of the compute work
-        VkCommandBuffer uploadCmd = uploadPool->primaryCommandBuffers[0];
-        resetCmdBuffer(uploadCmd);
-        beginCmdBuffer(uploadCmd);
-        size_t tempSizeConverter1 = converter1.getTempMemoryNeeded();
-        converter1.placeInput(uploadCmd, srcp1, lineSize, converterTempMemory, onDevice & 1);
-        converter2.placeInput(uploadCmd, srcp2, lineSize2, converterTempMemory+tempSizeConverter1, onDevice & 2);
-        endCmdBuffer(uploadCmd);
+        VkCommandBuffer uploadCmd = frameUpload.record(converter1, converter2, converterTempMemory, srcp1, srcp2, lineSize, lineSize2, onDevice);
         resetCmdBuffer(cmdBuffs[1]);
         beginCmdBuffer(cmdBuffs[1]);
         converter1.placeToFloat(cmdBuffs[1]);
@@ -149,7 +140,7 @@ public:
         endCmdBuffer(cmdBuffs[1]);
 
         //now we can execute cmdBuffs1 and 2 but synchronized by semaphore
-        deviceHelper->device.executeUploadThenBuffers(uploadCmd, uploadSemaphore, cmdBuffs.data()+1, &semaphore, 2, fence);
+        deviceHelper->device.executeUploadThenBuffers(uploadCmd, frameUpload.semaphore, cmdBuffs.data()+1, &semaphore, 2, fence);
         //then we have nothing else to do that wait
         fence->synchronize();
         //the sums should be in sumsCPU
