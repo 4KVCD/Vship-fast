@@ -773,20 +773,22 @@ public:
     //handle: CUDA's cuImportExternalMemory and Vulkan's VkImportMemoryWin32HandleInfoKHR take it. Returns its address
     //here; *handle is closed by the caller once imported, *allocationBytes is the size the importer is told and
     //*memoryType the type an importing Vulkan device allocates it as. Freed with freeDevice.
+    //Its errors are typed for Vship_DeviceInputMalloc (THROW_ERROR's are all HIPError): NotSupported where the driver
+    //cannot share memory, OutOfVRAM where the allocation fails, HIPError for the other Vulkan calls.
     VkDeviceAddress mallocExportedDevice(size_t size, void** handle, uint64_t* allocationBytes, uint32_t* memoryType){
-        if (!exportsMemory()) THROW_ERROR("this GPU's driver cannot share memory with another API");
+        if (!exportsMemory()) throw VshipError(NotSupported, __FILE__, __LINE__, "this GPU's driver cannot share memory with another API");
         VkBuffer buffer = createExportableBuffer(size);
         VkMemoryRequirements requirements;
         vkGetBufferMemoryRequirements(device, buffer, &requirements);
         const int type = deviceLocalMemoryType(requirements.memoryTypeBits);
         if (type < 0){
             vkDestroyBuffer(device, buffer, nullptr);
-            THROW_ERROR("No GPU memory type can be shared");
+            throw VshipError(NotSupported, __FILE__, __LINE__, "No GPU memory type can be shared");
         }
         const VkDeviceMemory memory = allocateExportable(buffer, requirements.size, (uint32_t)type);
         if (memory == VK_NULL_HANDLE){
             vkDestroyBuffer(device, buffer, nullptr);
-            THROW_ERROR("Failed to allocate shared GPU memory");
+            throw VshipError(OutOfVRAM, __FILE__, __LINE__, "Failed to allocate shared GPU memory");
         }
         void* exported = nullptr;
         if (vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS || !exportWin32Handle(memory, &exported)){

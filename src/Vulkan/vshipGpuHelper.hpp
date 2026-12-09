@@ -96,21 +96,17 @@ void Vship_PinnedFreeImpl(void* ptr, int gpu_id){
     }
 }
 
+//mallocExportedDevice throws the error types this API reports
 void Vship_DeviceInputMallocImpl(uint64_t* address, void** handle, uint64_t* allocationBytes, uint32_t* memoryType, uint64_t size, int gpu_id){
-    VkDeviceManager& device = getGlobalVulkanInstance().get(gpu_id)->device;
-    if (!device.exportsMemory()) throw VshipError(NotSupported, __FILE__, __LINE__, "this GPU's driver cannot share memory with another API");
-    try{
-        *address = device.mallocExportedDevice(size, handle, allocationBytes, memoryType);
-    } catch(std::runtime_error& e){
-        throw VshipError(OutOfVRAM, __FILE__, __LINE__, e.what());
-    }
+    *address = getGlobalVulkanInstance().get(gpu_id)->device.mallocExportedDevice(size, handle, allocationBytes, memoryType);
 }
 
 void Vship_DeviceInputFreeImpl(uint64_t address, int gpu_id){
     try{
         getGlobalVulkanInstance().get(gpu_id)->device.freeDevice(address);
-    } catch(std::runtime_error& e){
-        throw VshipError(BadPointer, __FILE__, __LINE__, e.what());
+    } catch(const VshipError&){
+        //freeDevice fails for memory of Vship_DeviceInputMalloc's only when the address is not an allocation's
+        throw VshipError(BadPointer, __FILE__, __LINE__, "Vship_DeviceInputFree was given an address Vship_DeviceInputMalloc did not return");
     }
 }
 
