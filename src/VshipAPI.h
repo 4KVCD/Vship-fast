@@ -115,8 +115,9 @@ EXPORTPREPROCESS Vship_Exception Vship_GPUFullCheck(int gpu_id);
 //however, if you want the exact amount, the integer returned is the size needed. So you can use len=0 to retrieve the size, allocate and then the correct len.
 EXPORTPREPROCESS int Vship_GetErrorMessage(Vship_Exception exception, char* out_message, int len);
 
-//works exactly like the above function but return more details, only about the last error that happened
-//for multithreaded scenarios, (ie one thread per handler) refer to the Handler versions of this function below
+//works exactly like the above function but return more details, only about the last error that happened on the calling thread:
+//ask on the thread whose call failed. The text is at most 1023 characters long
+//for the errors of a handler used by several threads, refer to the Handler versions of this function below
 EXPORTPREPROCESS int Vship_GetDetailedLastError(char* out_message, int len);
 
 EXPORTPREPROCESS Vship_Exception Vship_PinnedMalloc2(void** ptr, uint64_t size, int gpu_id);
@@ -178,7 +179,7 @@ EXPORTPREPROCESS Vship_Exception Vship_InitHandler(Vship_Handle* handler, void* 
 
 EXPORTPREPROCESS Vship_Exception Vship_FreeHandler(Vship_Handle handler);
 
-//works exactly like Vship_GetDetailedLastError but returns the last error of a handler instead of being global which is better in multithreaded scenarios
+//works exactly like Vship_GetDetailedLastError but returns the last error of a handler, whichever thread it happened on, instead of the calling thread's
 //if it returns 0, it means an error occurent inside, you should use Vship_GetDetailedLastError
 EXPORTPREPROCESS int Vship_GetDetailedLastErrorHandler(Vship_Handle handler, char* out_message, int len);
 
@@ -256,7 +257,7 @@ EXPORTPREPROCESS Vship_Exception Vship_SSIMU2Free(Vship_SSIMU2Handler handler);
 //the frame is not overwritten
 EXPORTPREPROCESS Vship_Exception Vship_ComputeSSIMU2(Vship_SSIMU2Handler handler, double* score, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3]);
 
-//works exactly like Vship_GetDetailedLastError but returns the last error of a handler instead of being global which is better in multithreaded scenarios
+//works exactly like Vship_GetDetailedLastError but returns the last error of a handler, whichever thread it happened on, instead of the calling thread's
 //if it returns 0, it means an error occurent inside, you should use Vship_GetDetailedLastError
 EXPORTPREPROCESS int Vship_SSIMU2GetDetailedLastError(Vship_SSIMU2Handler handler, char* out_message, int len);
 
@@ -284,7 +285,7 @@ EXPORTPREPROCESS Vship_Exception Vship_ButteraugliFree(Vship_ButteraugliHandler 
 //output in score
 EXPORTPREPROCESS Vship_Exception Vship_ComputeButteraugli(Vship_ButteraugliHandler handler, Vship_ButteraugliScore* score, const uint8_t *dstp, int64_t dststride, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3]);
 
-//works exactly like Vship_GetDetailedLastError but returns the last error of a handler instead of being global which is better in multithreaded scenarios
+//works exactly like Vship_GetDetailedLastError but returns the last error of a handler, whichever thread it happened on, instead of the calling thread's
 //if it returns 0, it means an error occurent inside, you should use Vship_GetDetailedLastError
 EXPORTPREPROCESS int Vship_ButteraugliGetDetailedLastError(Vship_ButteraugliHandler handler, char* out_message, int len);
 
@@ -326,7 +327,7 @@ EXPORTPREPROCESS Vship_Exception Vship_LoadTemporalCVVDP(Vship_CVVDPHandler hand
 //ideally, for a video, you feed all the frames, and then only at the very last frame submitted you take the score
 EXPORTPREPROCESS Vship_Exception Vship_ComputeCVVDP(Vship_CVVDPHandler handler, double* score, const uint8_t *dstp, int64_t dststride, const uint8_t* srcp1[3], const uint8_t* srcp2[3], const int64_t lineSize[3], const int64_t lineSize2[3]);
 
-//works exactly like Vship_GetDetailedLastError but returns the last error of a handler instead of being global which is better in multithreaded scenarios
+//works exactly like Vship_GetDetailedLastError but returns the last error of a handler, whichever thread it happened on, instead of the calling thread's
 //if it returns 0, it means an error occurent inside, you should use Vship_GetDetailedLastError
 EXPORTPREPROCESS int Vship_CVVDPGetDetailedLastError(Vship_CVVDPHandler handler, char* out_message, int len);
 

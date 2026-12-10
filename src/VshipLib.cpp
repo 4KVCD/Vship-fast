@@ -52,7 +52,18 @@ struct HandlerData{
     VshipError lastError = VshipError(NoError, "Your Heart", 0, "");
 };
 
-VshipError lastError = VshipError(NoError, "Your Heart", 0, "");
+//The text of a thread's last error, cut to the buffer. Nothing in it has a destructor: the library may be unloaded
+//before a thread that had an error ends.
+struct LastErrorText{
+    char text[1024]; //empty until the thread's first error
+
+    void operator=(const VshipError& error){
+        const std::string message = error.getErrorMessage();
+        text[message.copy(text, sizeof(text)-1)] = '\0';
+    }
+};
+static_assert(std::is_trivially_destructible_v<LastErrorText>);
+thread_local LastErrorText lastError;
 
 extern "C"{
 
@@ -113,7 +124,7 @@ int Vship_GetErrorMessage(Vship_Exception exception, char* out_message, int len)
 }
 
 int Vship_GetDetailedLastError(char* out_message, int len){
-    std::string cppstr = lastError.getErrorMessage();
+    std::string cppstr = (lastError.text[0] != '\0') ? lastError.text : VshipError(NoError, "Your Heart", 0, "").getErrorMessage();
     if (len == 0) return cppstr.size()+1; //required size to fit the whole message
     const int msglength = std::min(len-1, (int)cppstr.size());
     memcpy(out_message, cppstr.c_str(), msglength);

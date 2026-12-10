@@ -171,9 +171,9 @@ There is 3 levels of error managment that are really applicable with vship.
 
 level 1 is using the error returned by function (type Vship_Exception) and use Vship_GetErrorMessage to obtain its meaning while considering the function failed. This returns some basic informations about why it failed.
 
-level 2 allows to get more detail for a human and consist in Vship_GetDetailedLastError. However in threaded scenarios where multiple errors could arise at the same time in multiple handlers, this function might not be enough.
+level 2 allows to get more detail for a human and consist in Vship_GetDetailedLastError. It knows the last error of the thread that calls it, so call it on the thread whose call failed.
 
-level 3 is the above but using Vship_GetDetailedLastErrorHandler which returns the last error of a specific handler which alleviate threading issues.
+level 3 is the above but using Vship_GetDetailedLastErrorHandler which returns the last error of a specific handler, whichever thread it happened on.
 
 ### Performance concerns
 
@@ -275,7 +275,7 @@ free(errmsg2);
 
 ### int Vship_GetDetailedLastError(char* out_message, int len);
 
-This function works similarly to Vship_GetErrorMessage. But the error message that is returned contains more details. This function will hold onto the last error that happened in vship as a whole.This means that if a call has an error and another right after does not, this function will still return the error message of the error.
+This function works similarly to Vship_GetErrorMessage. But the error message that is returned contains more details. This function will hold onto the last error that happened on the calling thread: ask on the thread whose call failed. This means that if a call has an error and another right after does not, this function will still return the error message of the error. The text is cut to 1023 characters.
 
 ### int Vship_GetDetailedLastErrorHandler(void* handler, char* out_message, int len);
 
