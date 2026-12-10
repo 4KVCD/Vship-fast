@@ -455,7 +455,7 @@ public:
         float* intermediate;
         if (dstp != NULL){
             isHostAllocated = deviceHelper->device.isHostAllocated(dstp);
-            intermediate = isHostAllocated ? (float*)dstp : lazyPinnedRealloc(dststride * resize_height*sizeof(float));
+            intermediate = isHostAllocated ? (float*)dstp : lazyPinnedRealloc(dststride * resize_height);
             resetCmdBuffer(cmdBuffs[3]);
             beginCmdBuffer(cmdBuffs[3]);
             placeCVVDPDistmap(deviceHelper, cmdBuffs[3], mem_d, resize_width, resize_height, model);
