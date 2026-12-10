@@ -160,14 +160,8 @@ class VkDeviceManagerList{
     std::mutex cached_suitableLock;
     bool getSuitable(uint i){
         //when writing this we need to lock
-        cached_suitableLock.lock();
-        try{
-            if (cached_suitable[i] == 0) cached_suitable[i] = (isDeviceSuitable(hwlist[i])) ? 2 : 1;
-        } catch (std::runtime_error& e){
-            cached_suitableLock.unlock();
-            throw VshipError(HIPError, __FILE__, __LINE__, e.what());
-        }
-        cached_suitableLock.unlock();
+        std::lock_guard<std::mutex> guard(cached_suitableLock);
+        if (cached_suitable[i] == 0) cached_suitable[i] = (isDeviceSuitable(hwlist[i])) ? 2 : 1;
         return (cached_suitable[i] == 2) ? true : false;
     }
 public:
@@ -228,16 +222,9 @@ public:
     VshipDeviceHelper* get(uint i){
         if (i >= hwlist.size()) throw VshipError(BadDeviceArgument, __FILE__, __LINE__);
         if (!getSuitable(i)) throw VshipError(BadDeviceCode, __FILE__, __LINE__);
-        devicesLock.lock();
-        if (devices[i] == NULL) {
-            try{
-                devices[i] = new VshipDeviceHelper(vkInstance.instance, hwlist[i]);
-            } catch(std::runtime_error& e){
-                devicesLock.unlock();
-                throw VshipError(HIPError, __FILE__, __LINE__, e.what());
-            }
-        }
-        devicesLock.unlock();
+        //released too when the device cannot be made (its constructor throws): the next call tries again
+        std::lock_guard<std::mutex> guard(devicesLock);
+        if (devices[i] == NULL) devices[i] = new VshipDeviceHelper(vkInstance.instance, hwlist[i]);
         return devices[i];
     }
     ~VkDeviceManagerList(){

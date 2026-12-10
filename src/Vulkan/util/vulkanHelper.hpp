@@ -865,7 +865,7 @@ public:
         hostMapToInfoLock.lock();
         if (hostMapToInfo.find(ptr) == hostMapToInfo.end()) {
             hostMapToInfoLock.unlock();
-            THROW_ERROR("Freeing a ptr that wasnt allocated");
+            throw VshipError(BadPointer, __FILE__, __LINE__, "Freeing a ptr that wasnt allocated");
         }
         auto [address, size] = hostMapToInfo[ptr];
         hostMapToInfo.erase(ptr);

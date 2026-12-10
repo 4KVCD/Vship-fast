@@ -81,19 +81,17 @@ void Vship_GetDeviceInfoImpl(Vship_DeviceInfo* device_info, int gpu_id){
 }
 
 void Vship_PinnedMallocImpl(void** ptr, uint64_t size, int gpu_id){
+    auto& device = getGlobalVulkanInstance().get(gpu_id)->device; //its own errors keep their type
     try{
-        *ptr = getGlobalVulkanInstance().get(gpu_id)->device.mallocHost(size);
-    } catch(std::runtime_error& e){
-        throw VshipError(OutOfRAM, __FILE__, __LINE__, e.what());
+        *ptr = device.mallocHost(size);
+    } catch(const VshipError&){
+        throw VshipError(OutOfRAM, __FILE__, __LINE__, "Vship_PinnedMalloc could not allocate the memory");
     }
 }
 
+//freeHost throws BadPointer for a pointer Vship_PinnedMalloc did not return, and its own error when the free fails (MoltenVK)
 void Vship_PinnedFreeImpl(void* ptr, int gpu_id){
-    try{
-        getGlobalVulkanInstance().get(gpu_id)->device.freeHost(ptr);
-    } catch(std::runtime_error& e){
-        throw VshipError(BadPointer, __FILE__, __LINE__, e.what());
-    }
+    getGlobalVulkanInstance().get(gpu_id)->device.freeHost(ptr);
 }
 
 //mallocExportedDevice throws the error types this API reports
@@ -102,8 +100,9 @@ void Vship_DeviceInputMallocImpl(uint64_t* address, void** handle, uint64_t* all
 }
 
 void Vship_DeviceInputFreeImpl(uint64_t address, int gpu_id){
+    auto& device = getGlobalVulkanInstance().get(gpu_id)->device;
     try{
-        getGlobalVulkanInstance().get(gpu_id)->device.freeDevice(address);
+        device.freeDevice(address);
     } catch(const VshipError&){
         //freeDevice fails for memory of Vship_DeviceInputMalloc's only when the address is not an allocation's
         throw VshipError(BadPointer, __FILE__, __LINE__, "Vship_DeviceInputFree was given an address Vship_DeviceInputMalloc did not return");
