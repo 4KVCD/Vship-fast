@@ -524,6 +524,7 @@ int Vship_SSIMU2GetDetailedLastError(Vship_SSIMU2Handler handler, char* out_mess
     }
     //we have this value by copy to be able to run with the mutex unlocked, the pointer could be invalidated if the vector was to change size
     auto* handlerdata = handlerHolder.elements[handler.id];
+    handlerHolder.lock.unlock();
     return Vship_GetDetailedLastErrorHandler(handlerdata, out_message, len);
 }
 
@@ -594,6 +595,7 @@ int Vship_ButteraugliGetDetailedLastError(Vship_ButteraugliHandler handler, char
     }
     //we have this value by copy to be able to run with the mutex unlocked, the pointer could be invalidated if the vector was to change size
     auto* handlerdata = handlerHolder.elements[handler.id];
+    handlerHolder.lock.unlock();
     return Vship_GetDetailedLastErrorHandler(handlerdata, out_message, len);
 }
 
@@ -734,6 +736,7 @@ int Vship_CVVDPGetDetailedLastError(Vship_CVVDPHandler handler, char* out_messag
     }
     //we have this value by copy to be able to run with the mutex unlocked, the pointer could be invalidated if the vector was to change size
     auto* handlerdata = handlerHolder.elements[handler.id];
+    handlerHolder.lock.unlock();
     return Vship_GetDetailedLastErrorHandler(handlerdata, out_message, len);
 }
 
