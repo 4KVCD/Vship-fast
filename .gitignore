@@ -41,3 +41,7 @@ test.cpp
 *.out
 *.app
 FFVship
+
+# The shaders, embedded by shaderEmbedder
+include/libvshipSpvShaders.hpp
+shaderEmbedder

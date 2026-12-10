@@ -117,7 +117,8 @@ EXPORTPREPROCESS int Vship_GetErrorMessage(Vship_Exception exception, char* out_
 
 //works exactly like the above function but return more details, only about the last error that happened on the calling thread:
 //ask on the thread whose call failed. The text is at most 1023 characters long
-//for the errors of a handler used by several threads, refer to the Handler versions of this function below
+//for the errors of a handler used by several threads, refer to the Handler versions of this function below:
+//they must not be called while a call on that handler runs, which may be writing its error
 EXPORTPREPROCESS int Vship_GetDetailedLastError(char* out_message, int len);
 
 EXPORTPREPROCESS Vship_Exception Vship_PinnedMalloc2(void** ptr, uint64_t size, int gpu_id);

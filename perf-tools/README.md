@@ -11,13 +11,27 @@ library's import library or shared object).
   `-pq` (PQ BT.2020 input). With the environment variable `BENCH_PAD` set, the three tools pass the frames with
   padded lines (w+64 bytes for luma, w/2+32 for chroma, copied in row by row), as a caller with padded lines does;
   the scores must be the same as without it.
-- `formatsweep W H ref.yuv dist.yuv`: builds 2 frames of 27 input formats (8 to 16-bit and float, limited and
+- `formatsweep ref.mkv dist.mkv [start seconds]`: builds 2 frames of 27 input formats (8 to 16-bit and float, limited and
   full range, every chroma subsampling and location, odd sizes, the YUV matrices, the transfer functions, crop
-  and resize) from the 8-bit clip and prints the 3 metrics' scores as exact hex floats, one line per format.
+  and resize) from a video FFmpeg reads and prints the 3 metrics' scores as exact hex floats, one line per format.
 - `bench.ps1 -Tool <bench> -Builds <dir1>,<dir2>,... -Rounds 3 -Threads 1`: paired speed runs (Windows
   PowerShell): it alternates the builds so that drift affects them alike, and prints each build's median fps.
   It expects the clips as `$env:TEMP\vship-bench\tg1080_{ref,dis}.yuv` (1920x1080, 8 frames) and
   `bee4k_{ref,dis}.yuv` (3840x2160, 6 frames).
 
-A step's output is unchanged when the hex lines of two builds are identical. Outputs are only comparable
-between builds run on the same GPU and driver.
+- `frameidentity ref.mkv dist.mkv frames plain|pinned|pad|grow [start seconds] [gpu]`: every frame's scores of the 3
+  metrics as exact hex floats and hashes of the distortion maps, for a pair of videos FFmpeg reads (8 or 10-bit 4:2:0),
+  with the frames handed over in each of the ways the library takes them (the file's head says which).
+- `compare_shaders.py <old tree> <new tree> [name.spv ...] [--slangc PATH]`: builds both trees' shaders with one slangc
+  and says whether the SPIR-V is the same, names and debug info aside.
+
+## Showing that a change leaves the scores as they are
+
+1. A change to a shader's text: `compare_shaders.py`. The same instructions give the same output on every GPU; then the
+   committed `.spv` stays. The shaders the Mac compiles with fast math (`keepsFastMath` in `util/metalShaders.hpp`) must
+   stay the same, or be checked on a Mac.
+2. Everything else: build the library before and after the change, and run `formatsweep` and `frameidentity` with each:
+   a 1080p and a 4K pair, all four ways of handing over the frames. Every line must be the same. On Windows the tools
+   load the `libvship.dll` beside them, else the first on `PATH`.
+
+Outputs are only comparable between builds run on the same GPU and driver.

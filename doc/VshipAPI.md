@@ -173,7 +173,7 @@ level 1 is using the error returned by function (type Vship_Exception) and use V
 
 level 2 allows to get more detail for a human and consist in Vship_GetDetailedLastError. It knows the last error of the thread that calls it, so call it on the thread whose call failed.
 
-level 3 is the above but using Vship_GetDetailedLastErrorHandler which returns the last error of a specific handler, whichever thread it happened on.
+level 3 is the above but using Vship_GetDetailedLastErrorHandler which returns the last error of a specific handler, whichever thread it happened on. Do not call it while another call on that handler runs, which may be writing its error.
 
 ### Performance concerns
 

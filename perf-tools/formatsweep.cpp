@@ -1,8 +1,8 @@
 // Exactness sweep over input formats for libvship: builds two frames of every listed format (sample type, range,
-// chroma subsampling and location, matrix, transfer, primaries, odd sizes, crop, resize) from an 8-bit 4:2:0 clip,
+// chroma subsampling and location, matrix, transfer, primaries, odd sizes, crop, resize) from a video,
 // scores them with SSIMULACRA2, Butteraugli and CVVDP and prints every score as an exact hex float, so that the
 // outputs of two builds can be compared line by line.
-// usage: formatsweep W H ref.yuv dist.yuv   (raw 8-bit yuv420p, at least 2 frames)
+// usage: formatsweep ref.mkv dist.mkv [start seconds]   (FFmpeg decodes 2 frames, scaled to 640x360, 8-bit 4:2:0)
 #include "VshipAPI.h"
 #include <algorithm>
 #include <cstdio>
@@ -10,6 +10,15 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+// What a command writes, as it is (Windows' pipes change line ends unless told not to)
+static FILE* outputOf(const std::string& command) {
+#ifdef _WIN32
+    return _popen(command.c_str(), "rb");
+#else
+    return popen(command.c_str(), "r");
+#endif
+}
 
 static std::string lastError;
 static bool ok(Vship_Exception e) {
@@ -102,15 +111,17 @@ static Vship_Colorspace_t colorspace(const Format& fm) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 5) { fprintf(stderr, "usage: formatsweep W H ref.yuv dist.yuv\n"); return 1; }
-    Source ref{atoi(argv[1]), atoi(argv[2])}, dis{ref.w, ref.h};
+    if (argc < 3) { fprintf(stderr, "usage: formatsweep ref.mkv dist.mkv [start seconds]\n"); return 1; }
+    const std::string start = argc > 3 ? argv[3] : "0";
+    Source ref{640, 360, {}}, dis{ref.w, ref.h, {}};
     const size_t frameBytes = (size_t)ref.w * ref.h * 3 / 2;
     for (int k = 0; k < 2; k++) {
         Source& s = k ? dis : ref;
         s.data.resize(frameBytes * 2);
-        FILE* f = fopen(argv[3 + k], "rb");
-        if (!f || fread(s.data.data(), 1, s.data.size(), f) != s.data.size()) { fprintf(stderr, "cannot read %s\n", argv[3 + k]); return 1; }
-        fclose(f);
+        const std::string file = argv[1 + k];
+        FILE* f = outputOf("ffmpeg -v error -ss " + start + " -i \"" + file + "\" -frames:v 2 -vf scale=640:360 -f rawvideo -pix_fmt yuv420p -");
+        if (!f || fread(s.data.data(), 1, s.data.size(), f) != s.data.size()) { fprintf(stderr, "cannot read %s\n", file.c_str()); return 1; }
+        pclose(f);
     }
 
     const Vship_CropRectangle_t noCrop{0, 0, 0, 0};

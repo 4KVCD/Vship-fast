@@ -227,6 +227,9 @@ build: cleanbuild shaderEmbedder src/VshipLib.cpp genpkgConfig .FORCE
 	$(VSHIP_CXX) src/VshipLib.cpp $(CXXFLAGS) $(VSHIP_CXXFLAGS) $(LDFLAGS) $(VSHIP_LDFLAGS) -o "libvship$(dllend)"
 endif
 
+#The .spv files are committed. Build only those whose source changed, with slangc 2026.10.2: it gives the committed files
+#byte for byte, but for 7 that other versions built (basicOperations, chromaUpsample, diffnormsButter,
+#distmap_specificsCVVDP, lpyrCVVDP, resize, resizeCVVDP), which a full shaderBuild would change without need.
 shaderBuild: .FORCE
 	slangc src/Vulkan/util/shaders/Planed.slang -O2 -target spirv -profile spirv_1_3 -emit-spirv-directly -fvk-use-entrypoint-name -entry StrideEliminator -entry StrideAdder -o libvshipSpvShaders/Planed.spv
 	slangc src/Vulkan/util/shaders/kernelTest.slang -O2 -target spirv -profile spirv_1_3 -emit-spirv-directly -fvk-use-entrypoint-name -entry main -o libvshipSpvShaders/kernelTest.spv
