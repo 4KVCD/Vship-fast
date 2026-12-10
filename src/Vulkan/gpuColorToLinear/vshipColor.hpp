@@ -103,7 +103,10 @@ class Converter{
 
     uint8_t* getLazyPinned(size_t size){
         if (size > lazyPinnedSize){
-            if (lazyAllocatedPinnedMemory != NULL) deviceHelper->device.freeHost(lazyAllocatedPinnedMemory);
+            if (lazyAllocatedPinnedMemory != NULL){
+                lazyPinnedSize = 0; //forgotten first: if the free or the new allocation throws, it is not used or freed again
+                deviceHelper->device.freeHost(std::exchange(lazyAllocatedPinnedMemory, (uint8_t*)NULL));
+            }
             lazyAllocatedPinnedMemory = (uint8_t*)deviceHelper->device.mallocHost(size);
             lazyPinnedSize = size;
         }
@@ -113,7 +116,10 @@ class Converter{
     size_t lazyStagingSize = 0;
     VkDeviceAddress getLazyStaging(size_t size){
         if (size > lazyStagingSize){
-            if (lazyStaging != 0) deviceHelper->device.freeDevice(lazyStaging);
+            if (lazyStaging != 0){
+                lazyStagingSize = 0; //forgotten first: if the free or the new allocation throws, it is not used or freed again
+                deviceHelper->device.freeDevice(std::exchange(lazyStaging, 0));
+            }
             lazyStaging = deviceHelper->device.mallocDevice(size);
             lazyStagingSize = size;
         }
@@ -121,7 +127,10 @@ class Converter{
     }
     VkDeviceAddress getLazyDevice(size_t size){
         if (size > lazyReceiverSize){
-            if (lazyAllocatedReceiverMemory != 0) deviceHelper->device.freeDevice(lazyAllocatedReceiverMemory);
+            if (lazyAllocatedReceiverMemory != 0){
+                lazyReceiverSize = 0; //forgotten first: if the free or the new allocation throws, it is not used or freed again
+                deviceHelper->device.freeDevice(std::exchange(lazyAllocatedReceiverMemory, 0));
+            }
             lazyAllocatedReceiverMemory = deviceHelper->device.mallocDevice(size);
             lazyReceiverSize = size;
         }

@@ -161,8 +161,9 @@ class ButterComputingImplementation{
     //realloc outputCPU if needed, returns it anyway
     float* lazyPinnedRealloc(uint64_t size){
         if (size <= outputCPUSize) return outputCPU;
-        if (outputCPUSize != 0){
-            deviceHelper->device.freeHost((void*)outputCPU);
+        if (outputCPU != NULL){
+            outputCPUSize = 0; //forgotten first: if the free or the new allocation throws, it is not used or freed again
+            deviceHelper->device.freeHost((void*)std::exchange(outputCPU, (float*)NULL));
         }
         outputCPU = (float*)deviceHelper->device.mallocHost(size);
         outputCPUSize = size;
