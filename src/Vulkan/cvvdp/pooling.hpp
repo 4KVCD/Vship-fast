@@ -2,19 +2,11 @@
 
 namespace cvvdp{
 
-//The conditions of a reduceSum or reduceSums job, bits as shaders/pooling.slang reads them
-constexpr uint32_t REDUCE_DIVIDE = 1;         //divide the sum by the size
-constexpr uint32_t REDUCE_INVERSE_POWER = 2;  //apply the inverse power to the result
-constexpr uint32_t REDUCE_POWER = 4;          //apply the power to the inputs (multiplied by scale first)
-constexpr uint32_t REDUCE_SAFE_POW = 8;       //pycvvdp's safe_pow for both powers
-constexpr uint32_t REDUCE_CLAMP_MIN = 16;     //clamp the inputs at 0.01 first
-//The inputs a reduceSum workgroup adds, and reduceSums' blocks
-constexpr int64_t reduceBlockSize = 1024;
+#include "shaders/poolingLayout.h"
 
 template<int power, bool applyPower, bool applyInversePower>
 void placeReduceSum(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress dst, VkDeviceAddress src, int64_t size, bool divide, float scale, bool safePow, bool clampMin){
-    constexpr uint th_x = 1024;
-    int64_t bl_x = (size+th_x-1)/th_x;
+    int64_t bl_x = (size+reduceBlockSize-1)/reduceBlockSize;
 
     uint conditions = (clampMin ? REDUCE_CLAMP_MIN : 0)|(safePow ? REDUCE_SAFE_POW : 0)|(applyPower ? REDUCE_POWER : 0)|(applyInversePower ? REDUCE_INVERSE_POWER : 0)|(divide ? REDUCE_DIVIDE : 0);
     VkPipeline pipeline = deviceHelper->cachedPipeline["poolingCVVDP.spv:reduceSum"];
@@ -33,9 +25,9 @@ void placeReduceSum(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, Vk
 template<int power>
 void placeComputeMean(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress src, VkDeviceAddress temp, int64_t size, bool divide, float scale = 1.f, bool safePow = false, bool clampMin = false){
     VkDeviceAddress final_dst = temp; //to contain temp[0]
-    VkDeviceAddress tempbuffer[3] = {temp+sizeof(float)*1, temp+sizeof(float)*(1+(size+1023)/1024), src};
+    VkDeviceAddress tempbuffer[3] = {temp+sizeof(float)*1, temp+sizeof(float)*(1+(size+reduceBlockSize-1)/reduceBlockSize), src};
     int oscillator = 2; //corresponds to current source except the first time
-    while (size > 1024){
+    while (size > reduceBlockSize){
         int destination = (oscillator == 2) ? 0 : (oscillator^1);
         if (oscillator == 2){
             placeReduceSum<power, true, false>(deviceHelper, cmdBuff, tempbuffer[destination], tempbuffer[oscillator], size, divide, scale, safePow, clampMin); 
@@ -43,7 +35,7 @@ void placeComputeMean(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, 
             placeReduceSum<power, false, false>(deviceHelper, cmdBuff, tempbuffer[destination], tempbuffer[oscillator], size, false, scale, safePow, clampMin); 
         }
         oscillator = destination;
-        size = (size+1023)/1024;
+        size = (size+reduceBlockSize-1)/reduceBlockSize;
     }
     if (oscillator == 2){
         placeReduceSum<power, true, true>(deviceHelper, cmdBuff, final_dst, tempbuffer[oscillator], size, divide, scale, safePow, clampMin); 
@@ -96,13 +88,12 @@ public:
     }
     //dst holds the extent of all the means' results, for the barrier after them
     void place(VkCommandBuffer cmdBuff, VkDeviceAddress dst, size_t dstSize){
-        constexpr int blocksPerWorkgroup = 8; //TEAMS in shaders/pooling.slang
         VkPipeline pipeline = deviceHelper->cachedPipeline["poolingCVVDP.spv:reduceSums"];
         uint8_t kernelArguments[128];
         for (size_t pass = 0; pass+1 < passFirstJob.size(); pass++){
             const int64_t jobs = passFirstJob[pass+1]-passFirstJob[pass];
             fillKernelArguments(0, kernelArguments, jobs_d+sizeof(ReduceJob)*passFirstJob[pass], power);
-            deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, (passBlocks[pass]+blocksPerWorkgroup-1)/blocksPerWorkgroup, jobs, 1);
+            deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, (passBlocks[pass]+reduceBlocksPerWorkgroup-1)/reduceBlocksPerWorkgroup, jobs, 1);
             deviceHelper->device.placeMemoryBarriers(cmdBuff, {
                 {scratchBegin, scratchEnd-scratchBegin, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT},
                 {dst, dstSize, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT}
