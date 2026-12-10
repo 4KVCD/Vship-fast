@@ -66,8 +66,7 @@ float3 opaque3(float3 v, uint zero){
 // primaries when toPrimaries is set, as primariesToPrimaries does. Each step's result went through memory, so it
 // goes through opaque() and the compiler cannot combine the steps' arithmetic.
 float3 linearRGB(float* luma, uint8_t* rawLuma, int rawLumaFormat, float rawLumaScale, float* chroma1, float* chroma2, int64_t x, int64_t y, int64_t width, int64_t height, int verticalMode, Vship_YUVMatrix_t matrix, Vship_TransferFunction_t transfer, int libjxlArithmetic, int toPrimaries, Vship_Primaries_t primariesSource, Vship_Primaries_t primariesDestination, uint zero){
-    const int64_t i = y*width + x;
-    float3 val = {lumaAt(luma, rawLuma, rawLumaFormat, rawLumaScale, i, width, zero), opaque(upsampledChroma(chroma1, x, y, width, height, verticalMode), zero), opaque(upsampledChroma(chroma2, x, y, width, height, verticalMode), zero)};
+    float3 val = yuvAt(luma, rawLuma, rawLumaFormat, rawLumaScale, chroma1, chroma2, x, y, width, height, verticalMode, zero);
     val = inverseMatrixNCL(val, matrix);
     val = inverseTransfer(val, transfer, libjxlArithmetic != 0);
     val = inverseMatrixCL(val, matrix);

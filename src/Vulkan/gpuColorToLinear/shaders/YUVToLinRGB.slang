@@ -195,6 +195,15 @@ float lumaAt(float* luma, uint8_t* rawLuma, int rawLumaFormat, float rawLumaScal
     return opaque(rawLumaSample(rawLuma, (uint64_t)i, (uint64_t)width, rawLumaFormat, rawLumaScale), zero);
 }
 
+// The pixel at column x of row r as YUV: its luma (lumaAt) and its chroma upsampled to row r (upsampledChroma) from
+// chroma1 and chroma2. The upsampled chroma used to go through memory: opaque() keeps the compiler from fusing the
+// operations that produce it with those that use it.
+float3 yuvAt(float* luma, uint8_t* rawLuma, int rawLumaFormat, float rawLumaScale, float* chroma1, float* chroma2, int64_t x, int64_t r, int64_t width, int64_t height, int verticalMode, uint zero){
+    const int64_t i = r*width + x;
+    const float3 yuv = {lumaAt(luma, rawLuma, rawLumaFormat, rawLumaScale, i, width, zero), opaque(upsampledChroma(chroma1, x, r, width, height, verticalMode), zero), opaque(upsampledChroma(chroma2, x, r, width, height, verticalMode), zero)};
+    return yuv;
+}
+
 // YUVToLinRGB with the chroma's vertical upsampling done for each pixel instead of in a pass of its own: the
 // chroma comes from chroma1 and chroma2 (full width, verticalMode says which rows), the luma from p0 or rawLuma
 // (lumaAt), and the linear RGB goes to p0, p1 and p2. chroma1 and chroma2 may be p1 and p2 when verticalMode is
@@ -209,9 +218,7 @@ void YUVToLinRGBUpsampled(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : S
     if (x >= width) return;
     const int64_t i = r*width + x;
 
-    // the upsampled chroma used to go through memory: opaque() keeps the compiler from fusing the operations
-    // that produce it with those that use it
-    float3 val = {lumaAt(p0, rawLuma, rawLumaFormat, rawLumaScale, i, width, zero), opaque(upsampledChroma(chroma1, x, r, width, height, verticalMode), zero), opaque(upsampledChroma(chroma2, x, r, width, height, verticalMode), zero)};
+    float3 val = yuvAt(p0, rawLuma, rawLumaFormat, rawLumaScale, chroma1, chroma2, x, r, width, height, verticalMode, zero);
 
     val = inverseMatrixNCL(val, matrix);
     val = inverseTransfer(val, transfer, libjxlArithmetic != 0);

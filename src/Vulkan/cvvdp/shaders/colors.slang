@@ -70,7 +70,7 @@ void yuvToDKL(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID, u
     if (x >= width) return;
     const int64_t i = r*width + x;
 
-    float3 val = {lumaAt(luma, rawLuma, rawLumaFormat, rawLumaScale, i, width, zero), opaque(upsampledChroma(chroma1, x, r, width, height, verticalMode), zero), opaque(upsampledChroma(chroma2, x, r, width, height, verticalMode), zero)};
+    float3 val = yuvAt(luma, rawLuma, rawLumaFormat, rawLumaScale, chroma1, chroma2, x, r, width, height, verticalMode, zero);
     val = inverseMatrixNCL(val, matrix);
     val = inverseTransfer(val, transfer, libjxlArithmetic != 0);
     val = inverseMatrixCL(val, matrix);
