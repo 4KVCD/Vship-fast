@@ -286,6 +286,49 @@ void addKahan(int lane, int rowsInChunk, inout float total[SUMS_PER_WORKGROUP], 
     }
 }
 
+// libjxl's SSIMMap for one pixel: its blurred signals at index of blurredChunk (img1*img1, img2*img2, img1*img2)
+// and their means mu1 and mu2
+float ssimMap(int index, float mu1, float mu2, uint zero){
+    const float mu11 = opaque(mu1*mu1, zero);
+    const float mu22 = opaque(mu2*mu2, zero);
+    const float mu12 = opaque(mu1*mu2, zero);
+    const float muDiff = mu1 - mu2;
+    const float num_m = 1.0f - opaque(muDiff*muDiff, zero);
+    const float num_s = 2.0f*(blurredChunk[2][index] - mu12) + kC2;
+    const float denom_s = ((blurredChunk[0][index] - mu11) + (blurredChunk[1][index] - mu22)) + kC2;
+    return max(1.0f - divide(opaque(num_m*num_s, zero), denom_s), 0.0f);
+}
+
+// libjxl's EdgeDiffMap for one pixel: pixel1 and pixel2 with their means mu1 and mu2 give
+// (1 + |img2 - mu2|)/(1 + |img1 - mu1|) - 1, written as a difference over 1 + |img1 - mu1| so that float keeps the
+// precision libjxl gets from double. Its positive part is the artifact, its negative part the detail lost.
+float edgeDiffMap(float pixel1, float pixel2, float mu1, float mu2){
+    const float edge1 = abs(pixel1 - mu1);
+    const float edge2 = abs(pixel2 - mu2);
+    return divide(edge2 - edge1, 1.0f + edge1);
+}
+
+// The workgroup's sums over its columns of the first pair of warps' totals (s == 0), added in a tree in
+// columnSums, written to sums[SUMS_PER_WORKGROUP*workgroup ...]. Every thread of the workgroup calls it.
+void reduceColumnSums(int s, int lane, float total[SUMS_PER_WORKGROUP], float* sums, uint workgroup){
+    if (s == 0){
+        [ForceUnroll]
+        for (int i = 0; i < SUMS_PER_WORKGROUP; i++) columnSums[i][lane] = total[i];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (int next = COLUMN_GROUP/2; next > 0; next /= 2){
+        if (s == 0 && lane < next){
+            [ForceUnroll]
+            for (int i = 0; i < SUMS_PER_WORKGROUP; i++) columnSums[i][lane] += columnSums[i][lane + next];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (s == 0 && lane == 0){
+        [ForceUnroll]
+        for (int i = 0; i < SUMS_PER_WORKGROUP; i++) sums[SUMS_PER_WORKGROUP*workgroup + i] = columnSums[i][0];
+    }
+}
+
 [shader("compute")]
 [numthreads(COLUMN_GROUP, SIGNALS, 1)]
 void blurColumnsAndScore(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID, uniform float* img1Base, uniform float* img2Base, uniform float* rowsBase, uniform float* coefficients, uniform float* sumsBase, uniform int64_t planeStride, uniform int64_t baseWidth, uniform int64_t baseHeight, uniform int firstScale, uniform int firstPlane, uniform int planes, uniform uint zero){
@@ -347,24 +390,8 @@ void blurColumnsAndScore(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV
                 const int index = rr*COLUMN_GROUP + lane;
                 const float mu1 = blurredChunk[3][index];
                 const float mu2 = blurredChunk[4][index];
-
-                // SSIMMap
-                const float mu11 = opaque(mu1*mu1, zero);
-                const float mu22 = opaque(mu2*mu2, zero);
-                const float mu12 = opaque(mu1*mu2, zero);
-                const float muDiff = mu1 - mu2;
-                const float num_m = 1.0f - opaque(muDiff*muDiff, zero);
-                const float num_s = 2.0f*(blurredChunk[2][index] - mu12) + kC2;
-                const float denom_s = ((blurredChunk[0][index] - mu11) + (blurredChunk[1][index] - mu22)) + kC2;
-                const float ssim = max(1.0f - divide(opaque(num_m*num_s, zero), denom_s), 0.0f);
-
-                // EdgeDiffMap: (1 + |img2 - mu2|)/(1 + |img1 - mu1|) - 1, written as a difference over 1 + |img1 - mu1|
-                // so that float keeps the precision libjxl gets from double.
-                const float edge1 = abs(chunkPixels1[m] - mu1);
-                const float edge2 = abs(chunkPixels2[m] - mu2);
-                const float d = divide(edge2 - edge1, 1.0f + edge1);
-
-                valuesChunk[0][index] = ssim;
+                const float d = edgeDiffMap(chunkPixels1[m], chunkPixels2[m], mu1, mu2);
+                valuesChunk[0][index] = ssimMap(index, mu1, mu2, zero);
                 valuesChunk[1][index] = max(d, 0.0f);  // artifact
                 valuesChunk[2][index] = max(-d, 0.0f); // detail lost
             }
@@ -375,21 +402,5 @@ void blurColumnsAndScore(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV
         GroupMemoryBarrierWithGroupSync();
     }
 
-    // sum of the columns
-    if (s == 0){
-        [ForceUnroll]
-        for (int i = 0; i < SUMS_PER_WORKGROUP; i++) columnSums[i][lane] = total[i];
-    }
-    GroupMemoryBarrierWithGroupSync();
-    for (int next = COLUMN_GROUP/2; next > 0; next /= 2){
-        if (s == 0 && lane < next){
-            [ForceUnroll]
-            for (int i = 0; i < SUMS_PER_WORKGROUP; i++) columnSums[i][lane] += columnSums[i][lane + next];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (s == 0 && lane == 0){
-        [ForceUnroll]
-        for (int i = 0; i < SUMS_PER_WORKGROUP; i++) sums[SUMS_PER_WORKGROUP*blockIdx.x + i] = columnSums[i][0];
-    }
+    reduceColumnSums(s, lane, total, sums, blockIdx.x);
 }
