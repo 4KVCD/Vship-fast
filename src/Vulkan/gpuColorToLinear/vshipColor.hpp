@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../util/basicOperations.hpp"
+#include "../util/growingBuffer.hpp"
 
 //define enums for colorspaces
 #include "../../VshipColor.h"
@@ -53,11 +54,10 @@ class Converter{
     uint64_t width;
     uint64_t height;
 
-    uint8_t* lazyAllocatedPinnedMemory = NULL;
-    size_t lazyPinnedSize = 0;
-    //this is used if stride is too big, we need to reallocate memory on the fly
-    VkDeviceAddress lazyAllocatedReceiverMemory = 0;
-    size_t lazyReceiverSize = 0;
+    GrowingBuffer<uint8_t*> pinnedInput; //copyToPinned's
+    //placeUpload's, for what does not fit in the temp memory it is given: the upload, and the staging area
+    GrowingBuffer<VkDeviceAddress> uploadMemory;
+    GrowingBuffer<VkDeviceAddress> stagingMemory;
     VkDeviceAddress outPlanes[3]; //plane on which to put the data in the end will be given upfront
     VkDeviceAddress intermediatePlanes[3]; //can be either newly allocated or copy of outPlanes
     VkDeviceAddress uploadedPlanes[3]; //the input planes as copied by placeUpload, and their line sizes
@@ -101,41 +101,6 @@ class Converter{
     bool isCropped;
     bool isResized;
 
-    uint8_t* getLazyPinned(size_t size){
-        if (size > lazyPinnedSize){
-            if (lazyAllocatedPinnedMemory != NULL){
-                lazyPinnedSize = 0; //forgotten first: if the free or the new allocation throws, it is not used or freed again
-                deviceHelper->device.freeHost(std::exchange(lazyAllocatedPinnedMemory, (uint8_t*)NULL));
-            }
-            lazyAllocatedPinnedMemory = (uint8_t*)deviceHelper->device.mallocHost(size);
-            lazyPinnedSize = size;
-        }
-        return lazyAllocatedPinnedMemory;
-    }
-    VkDeviceAddress lazyStaging = 0;
-    size_t lazyStagingSize = 0;
-    VkDeviceAddress getLazyStaging(size_t size){
-        if (size > lazyStagingSize){
-            if (lazyStaging != 0){
-                lazyStagingSize = 0; //forgotten first: if the free or the new allocation throws, it is not used or freed again
-                deviceHelper->device.freeDevice(std::exchange(lazyStaging, 0));
-            }
-            lazyStaging = deviceHelper->device.mallocDevice(size);
-            lazyStagingSize = size;
-        }
-        return lazyStaging;
-    }
-    VkDeviceAddress getLazyDevice(size_t size){
-        if (size > lazyReceiverSize){
-            if (lazyAllocatedReceiverMemory != 0){
-                lazyReceiverSize = 0; //forgotten first: if the free or the new allocation throws, it is not used or freed again
-                deviceHelper->device.freeDevice(std::exchange(lazyAllocatedReceiverMemory, 0));
-            }
-            lazyAllocatedReceiverMemory = deviceHelper->device.mallocDevice(size);
-            lazyReceiverSize = size;
-        }
-        return lazyAllocatedReceiverMemory;
-    }
 public:
     Converter() = default;
     //width and height are of the input (before crop)
@@ -184,18 +149,9 @@ public:
         if (isResized || isCropped){
             deviceHelper->device.freeDevice(intermediatePlanes[0]);
         }
-        if (lazyAllocatedPinnedMemory != NULL){
-            deviceHelper->device.freeHost(lazyAllocatedPinnedMemory);
-            lazyAllocatedPinnedMemory = NULL;
-        }
-        if (lazyAllocatedReceiverMemory != 0){
-            deviceHelper->device.freeDevice(lazyAllocatedReceiverMemory);
-            lazyAllocatedReceiverMemory = 0;
-        }
-        if (lazyStaging != 0){
-            deviceHelper->device.freeDevice(lazyStaging);
-            lazyStaging = 0;
-        }
+        pinnedInput.destroy(deviceHelper);
+        uploadMemory.destroy(deviceHelper);
+        stagingMemory.destroy(deviceHelper);
     }
     int64_t getWidth(){
         return source_colorspace.target_width - source_colorspace.crop.left - source_colorspace.crop.right;
@@ -213,15 +169,15 @@ public:
     //Puts the 3 input planes on the GPU in the upload's layout (uploadOffset, uploadLineSize): the CPU copies them to
     //pinned memory unless they already are, and uploadCmd gets the copy commands, so it can be a command buffer of
     //the device's upload queue. placeToFloat converts them afterwards. The copies go to
-    //tempDevice when they fit in getTempMemoryNeeded(), else to a lazily allocated buffer.
+    //tempDevice when they fit in getTempMemoryNeeded(), else to a buffer of their own.
     void placeUpload(VkCommandBuffer uploadCmd, const uint8_t* inp[3], const int64_t lineSize[3], VkDeviceAddress tempDevice){
         const UploadSizes sizes = planUploadSizes(lineSize);
-        const VkDeviceAddress uploadBuffer = (uploadBytes <= getTempMemoryNeeded()) ? tempDevice : getLazyDevice(uploadBytes);
+        const VkDeviceAddress uploadBuffer = (uploadBytes <= getTempMemoryNeeded()) ? tempDevice : uploadMemory.get(deviceHelper, uploadBytes);
         //the staging area: in temp after what the conversion keeps there, else in a buffer of its own
         const size_t stagingOffset = uploadBytes + (readsRawLuma() ? chromaTempBytes() : 0);
         VkDeviceAddress staging = 0;
         if (sizes.staging != 0){
-            staging = (uploadBuffer == tempDevice && stagingOffset + sizes.staging <= getTempMemoryNeeded()) ? tempDevice + stagingOffset : getLazyStaging(sizes.staging);
+            staging = (uploadBuffer == tempDevice && stagingOffset + sizes.staging <= getTempMemoryNeeded()) ? tempDevice + stagingOffset : stagingMemory.get(deviceHelper, sizes.staging);
         }
         //all three through pinned memory unless the GPU can read each where it is
         const uint8_t* src[3] = {inp[0], inp[1], inp[2]};
@@ -252,9 +208,9 @@ public:
         }
         return true;
     }
-    //Copies the planes to the lazily allocated pinned memory, one after the other, and points src at the copies
+    //Copies the planes to pinnedInput, one after the other, and points src at the copies
     void copyToPinned(const uint8_t* inp[3], const UploadSizes& sizes, const uint8_t* src[3]){
-        uint8_t* pinned = getLazyPinned(sizes.pinned);
+        uint8_t* pinned = pinnedInput.get(deviceHelper, sizes.pinned);
         size_t offset = 0;
         for (uint i = 0; i < 3; i++){
             src[i] = pinned + offset;

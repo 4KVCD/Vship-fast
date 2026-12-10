@@ -4,6 +4,7 @@
 #include "../../util/VshipExceptions.hpp"
 #include "../util/gpuhelper.hpp"
 #include "../util/basicOperations.hpp"
+#include "../util/growingBuffer.hpp"
 #include "../../util/concurrency.hpp"
 #include "../gpuColorToLinear/vshipColor.hpp"
 
@@ -197,21 +198,9 @@ class CVVDPComputingImplementation{
     FenceManager* fence;
     std::vector<VkSemaphore> semaphores;
     float* outputScoresCPU = NULL;
-    float* outputCPU = NULL;
-    uint64_t outputCPUSize = 0;
+    GrowingBuffer<float*> distmapCPU; //the distortion map's copy, for a caller's map in memory the GPU cannot write
     VkDeviceAddress distmapAddress;
 
-    //realloc outputCPU if needed, returns it anyway
-    float* lazyPinnedRealloc(uint64_t size){
-        if (size <= outputCPUSize) return outputCPU;
-        if (outputCPU != NULL){
-            outputCPUSize = 0; //forgotten first: if the free or the new allocation throws, it is not used or freed again
-            deviceHelper->device.freeHost((void*)std::exchange(outputCPU, (float*)NULL));
-        }
-        outputCPU = (float*)deviceHelper->device.mallocHost(size);
-        outputCPUSize = size;
-        return outputCPU;
-    }
 public:
     int64_t resize_width = 0;
     int64_t resize_height = 0;
@@ -324,7 +313,7 @@ public:
         deviceHelper->device.destroySemaphores(semaphores[0]);
         deviceHelper->device.destroySemaphores(semaphores[1]);
         deviceHelper->device.freeDevice(mem_d);
-        if (outputCPU != NULL) deviceHelper->device.freeHost((void*)outputCPU);
+        distmapCPU.destroy(deviceHelper);
         deviceHelper->device.freeHost((void*)outputScoresCPU);
     }
     //records the copies of the two frames to the GPU, for the upload queue: placeLoadImageToRing's conversion uses them
@@ -456,7 +445,7 @@ public:
         float* intermediate;
         if (dstp != NULL){
             isHostAllocated = deviceHelper->device.isHostAllocated(dstp);
-            intermediate = isHostAllocated ? (float*)dstp : lazyPinnedRealloc(dststride * resize_height);
+            intermediate = isHostAllocated ? (float*)dstp : distmapCPU.get(deviceHelper, dststride * resize_height);
             resetCmdBuffer(cmdBuffs[3]);
             beginCmdBuffer(cmdBuffs[3]);
             placeCVVDPDistmap(deviceHelper, cmdBuffs[3], mem_d, resize_width, resize_height, model);
@@ -469,7 +458,6 @@ public:
         deviceHelper->device.executeUploadThenBuffers(uploadCmd, frameUpload.semaphore, cmdBuffs.data()+1, semaphores.data(), (dstp != NULL) ? 3 : 2, fence);
         //then we have nothing else to do that wait
         fence->synchronize();
-        //output should be in outputCPU
 
         if (dstp != NULL && intermediate != (float*)dstp){
             memcpy((float*)dstp, intermediate, dststride*resize_height);

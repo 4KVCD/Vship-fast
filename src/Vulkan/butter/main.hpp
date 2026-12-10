@@ -6,6 +6,7 @@
 #include "../../util/VshipExceptions.hpp"
 #include "../util/gpuhelper.hpp"
 #include "../util/basicOperations.hpp"
+#include "../util/growingBuffer.hpp"
 #include "../../util/concurrency.hpp"
 #include "../util/Planed.hpp"
 #include "../gpuColorToLinear/vshipColor.hpp"
@@ -154,21 +155,9 @@ class ButterComputingImplementation{
     FenceManager* fence;
     std::vector<VkSemaphore> semaphores;
     float* outputScoresCPU = NULL;
-    float* outputCPU = NULL;
-    uint64_t outputCPUSize = 0;
+    GrowingBuffer<float*> distmapCPU; //the distortion map's copy, for a caller's map in memory the GPU cannot write
     VkDeviceAddress distmapAddress;
 
-    //realloc outputCPU if needed, returns it anyway
-    float* lazyPinnedRealloc(uint64_t size){
-        if (size <= outputCPUSize) return outputCPU;
-        if (outputCPU != NULL){
-            outputCPUSize = 0; //forgotten first: if the free or the new allocation throws, it is not used or freed again
-            deviceHelper->device.freeHost((void*)std::exchange(outputCPU, (float*)NULL));
-        }
-        outputCPU = (float*)deviceHelper->device.mallocHost(size);
-        outputCPUSize = size;
-        return outputCPU;
-    }
 public:
     //Qnorm replace the old norm2 and allows getting really any norm wanted
     void init(Vship_Colorspace_t source_colorspace, Vship_Colorspace_t source_colorspace2, int gpu_id, int Qnorm, float intensity_multiplier){
@@ -240,7 +229,7 @@ public:
         deviceHelper->device.destroySemaphores(semaphores[0]);
         deviceHelper->device.destroySemaphores(semaphores[1]);
         deviceHelper->device.freeDevice(mem_d);
-        if (outputCPU != NULL) deviceHelper->device.freeHost((void*)outputCPU);
+        distmapCPU.destroy(deviceHelper);
         deviceHelper->device.freeHost((void*)outputScoresCPU);
     }
     //if dstp is NULL, distmap won't be retrieved
@@ -261,7 +250,7 @@ public:
         float* intermediate;
         if (dstp != NULL){
             isHostAllocated = deviceHelper->device.isHostAllocated(dstp);
-            intermediate = isHostAllocated ? (float*)dstp : lazyPinnedRealloc(dststride*height);
+            intermediate = isHostAllocated ? (float*)dstp : distmapCPU.get(deviceHelper, dststride*height);
             resetCmdBuffer(cmdBuffs[3]);
             beginCmdBuffer(cmdBuffs[3]);
             //distmap address is at +8 so we start at +9, src is from 0 to 6 and we prefer not to touch it
@@ -274,7 +263,6 @@ public:
         deviceHelper->device.executeUploadThenBuffers(uploadCmd, frameUpload.semaphore, cmdBuffs.data()+1, semaphores.data(), (dstp != NULL) ? 3 : 2, fence);
         //then we have nothing else to do that wait
         fence->synchronize();
-        //output should be in outputCPU
 
         if (dstp != NULL && intermediate != (float*)dstp){
             memcpy((float*)dstp, intermediate, dststride*height);
