@@ -5,7 +5,10 @@ import "../../util/shaders/exactMathModule";
 
 // A workgroup's 32x32 outputs need the diffs of a 40x40 window: 4 pixels more on each side, the lines' reach.
 static const int MALTA_TILE = 32;
-static const int MALTA_WINDOW = MALTA_TILE + 8;
+static const int MALTA_BORDER = 4; // the window reaches this far around the tile: the Malta lines' half length
+static const int MALTA_WINDOW = MALTA_TILE + 2*MALTA_BORDER;
+static const int MALTA_GROUP = 16; // a workgroup is MALTA_GROUP x MALTA_GROUP threads, each with 2 x 2 outputs
+static const int MALTA_THREADS = MALTA_GROUP*MALTA_GROUP;
 groupshared float diffs[MALTA_WINDOW*MALTA_WINDOW];
 
 // One diffs value of the window, dy rows and dx columns away from index o
@@ -337,6 +340,7 @@ float maltaDiff(float a, float b, float norm2_0gt1, float norm2_0lt1, float norm
     // them, so d is libjxl's result. The tests below cannot decide this case (their margins are 0), and sending it to
     // the double computation makes whole waves take that path, which is slow on GPUs with slow doubles.
     if (fabs0 == 0.0f && b == 0.0f) return d;
+    // 0.55 and 1.05 as double-floats: the float nearest libjxl's double, then the rest
     const FF tooSmall = ffMulFloat(ff(0.550000011920929f, -1.1920929132713809e-08f), fabs0, zero);
     const FF tooBig = ffMulFloat(ff(1.0499999523162842f, 4.7683716530855236e-08f), fabs0, zero);
     const float conditionMargin = MARGIN*(tooBig.hi + abs(b));
@@ -393,9 +397,9 @@ float maltaDiff(float a, float b, float norm2_0gt1, float norm2_0lt1, float norm
 
 // diffs of the workgroup's window (blockIdx), 0 outside the image, as libjxl's padded units read them
 void loadDiffs(uint3 threadIdx, uint3 blockIdx, float* lum0, float* lum1, uint64_t width, uint64_t height, float norm2_0gt1, float norm2_0lt1, float norm1, uint zero){
-    const int left = (int)blockIdx.x*MALTA_TILE - 4;
-    const int top = (int)blockIdx.y*MALTA_TILE - 4;
-    for (uint i = threadIdx.x + threadIdx.y*16; i < MALTA_WINDOW*MALTA_WINDOW; i += 256){
+    const int left = (int)blockIdx.x*MALTA_TILE - MALTA_BORDER;
+    const int top = (int)blockIdx.y*MALTA_TILE - MALTA_BORDER;
+    for (uint i = threadIdx.x + threadIdx.y*MALTA_GROUP; i < MALTA_WINDOW*MALTA_WINDOW; i += MALTA_THREADS){
         const int x = left + (int)(i % MALTA_WINDOW);
         const int y = top + (int)(i / MALTA_WINDOW);
         diffs[i] = (x < 0 || x >= (int)width || y < 0 || y >= (int)height) ? 0.0f : maltaDiff(lum0[y*width + x], lum1[y*width + x], norm2_0gt1, norm2_0lt1, norm1, zero);
@@ -403,34 +407,33 @@ void loadDiffs(uint3 threadIdx, uint3 blockIdx, float* lum0, float* lum1, uint64
     GroupMemoryBarrierWithGroupSync();
 }
 
-// block_diff_ac += libjxl's MaltaDiffMap: each thread adds the MaltaUnit of 4 of the workgroup's 32x32 outputs
-[shader("compute")]
-[numthreads(16, 16, 1)]
-void MaltaDiffMap(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID, uniform float* lum0, uniform float* lum1, uniform float* block_diff_ac, uniform uint64_t width, uniform uint64_t height, uniform float norm2_0gt1, uniform float norm2_0lt1, uniform float norm1, uniform uint zero) {
-    loadDiffs(threadIdx, blockIdx, lum0, lum1, width, height, norm2_0gt1, norm2_0lt1, norm1, zero);
+// block_diff_ac += libjxl's MaltaUnit (MaltaUnitLF when LF) of 4 of the workgroup's 32x32 outputs per thread, read
+// from the window loadDiffs filled
+void addMaltaUnits<let LF : bool>(uint3 threadIdx, uint3 blockIdx, float* block_diff_ac, uint64_t width, uint64_t height){
     [ForceUnroll]
     for (int k = 0; k < 4; k++){
-        const int ox = (int)threadIdx.x + 16*(k % 2);
-        const int oy = (int)threadIdx.y + 16*(k / 2);
+        const int ox = (int)threadIdx.x + MALTA_GROUP*(k % 2);
+        const int oy = (int)threadIdx.y + MALTA_GROUP*(k / 2);
         const uint64_t x = blockIdx.x*MALTA_TILE + ox;
         const uint64_t y = blockIdx.y*MALTA_TILE + oy;
-        const float result = MaltaUnit((oy + 4)*MALTA_WINDOW + ox + 4);
+        const int o = (oy + MALTA_BORDER)*MALTA_WINDOW + ox + MALTA_BORDER;
+        const float result = LF ? MaltaUnitLF(o) : MaltaUnit(o);
         if (x < width && y < height) block_diff_ac[y*width + x] += result;
     }
 }
 
+// block_diff_ac += libjxl's MaltaDiffMap
+[shader("compute")]
+[numthreads(MALTA_GROUP, MALTA_GROUP, 1)]
+void MaltaDiffMap(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID, uniform float* lum0, uniform float* lum1, uniform float* block_diff_ac, uniform uint64_t width, uniform uint64_t height, uniform float norm2_0gt1, uniform float norm2_0lt1, uniform float norm1, uniform uint zero) {
+    loadDiffs(threadIdx, blockIdx, lum0, lum1, width, height, norm2_0gt1, norm2_0lt1, norm1, zero);
+    addMaltaUnits<false>(threadIdx, blockIdx, block_diff_ac, width, height);
+}
+
 // block_diff_ac += libjxl's MaltaDiffMapLF, as MaltaDiffMap with MaltaUnitLF's lines
 [shader("compute")]
-[numthreads(16, 16, 1)]
+[numthreads(MALTA_GROUP, MALTA_GROUP, 1)]
 void MaltaDiffMapLF(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV_GroupID, uniform float* lum0, uniform float* lum1, uniform float* block_diff_ac, uniform uint64_t width, uniform uint64_t height, uniform float norm2_0gt1, uniform float norm2_0lt1, uniform float norm1, uniform uint zero) {
     loadDiffs(threadIdx, blockIdx, lum0, lum1, width, height, norm2_0gt1, norm2_0lt1, norm1, zero);
-    [ForceUnroll]
-    for (int k = 0; k < 4; k++){
-        const int ox = (int)threadIdx.x + 16*(k % 2);
-        const int oy = (int)threadIdx.y + 16*(k / 2);
-        const uint64_t x = blockIdx.x*MALTA_TILE + ox;
-        const uint64_t y = blockIdx.y*MALTA_TILE + oy;
-        const float result = MaltaUnitLF((oy + 4)*MALTA_WINDOW + ox + 4);
-        if (x < width && y < height) block_diff_ac[y*width + x] += result;
-    }
+    addMaltaUnits<true>(threadIdx, blockIdx, block_diff_ac, width, height);
 }
