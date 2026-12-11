@@ -27,7 +27,8 @@ void placeYUVToLinRGB(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, 
 //(placeYuvToPyramid, placeYUVToDKL) take it too.
 struct PixelConversion{
     //the luma: a float plane, or (rawLuma not 0) the uploaded integer plane, which the kernel converts as
-    //convertToFloatPlane would (rawLumaSample in shaders/anyDepthToFloat.slang); lumaBytes is the plane's size
+    //convertToFloatPlane would (rawLumaSample in shaders/anyDepthToFloat.slang, rawLumaFormat its sample type and, from
+    //bit 8, its range); lumaBytes is the plane's size
     VkDeviceAddress luma = 0;
     VkDeviceAddress rawLuma = 0;
     int rawLumaFormat = 0;

@@ -37,7 +37,7 @@ size_t getTempMemoryNeeded(Vship_Colorspace_t source_colorspace){
     return sizeof(float)*maxWidth*maxHeight*maxplaneBuffer;
 }
 
-//The upload's planes (16-byte aligned for the conversion kernel's reads), and the pinned and staging copies
+//The upload's planes (aligned to any sample type, for the conversion kernel's reads), and the pinned and staging copies
 //placeUpload makes of them, each start on a multiple of uploadAlignment bytes
 constexpr size_t uploadAlignment = 16;
 constexpr size_t alignUp(size_t bytes){
@@ -63,8 +63,7 @@ class Converter{
     VkDeviceAddress uploadedPlanes[3]; //the input planes as copied by placeUpload, and their line sizes
     int64_t uploadedLineSize[3];
     //The upload's layout, the same for every frame so that kernels recorded once can read it: each plane's rows
-    //packed one after the other from uploadOffset[i] of the upload buffer, 16-byte aligned for the conversion
-    //kernel's reads.
+    //packed one after the other from uploadOffset[i] of the upload buffer, a multiple of uploadAlignment.
     int64_t uploadLineSize[3];
     size_t uploadOffset[3];
     size_t uploadBytes = 0;
@@ -341,7 +340,7 @@ public:
             //temp is the upload buffer placeUpload was given
             conversion.luma = 0;
             conversion.rawLuma = temp + uploadOffset[0];
-            conversion.rawLumaFormat = (int)source_colorspace.sample | ((int)source_colorspace.range << 8) | (misalignmentHandlingSample(uploadLineSize[0], source_colorspace.sample) ? 1 << 16 : 0);
+            conversion.rawLumaFormat = (int)source_colorspace.sample | ((int)source_colorspace.range << 8);
             conversion.rawLumaScale = fullRangeScaleSample(source_colorspace.sample, libjxlArithmetic);
             conversion.lumaBytes = uploadLineSize[0]*height;
         } else {

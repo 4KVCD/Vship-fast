@@ -40,11 +40,6 @@ float fullRangeScaleSample(Vship_Sample_t sampleType, bool libjxlArithmetic){
     return (libjxlArithmetic && bits != 0) ? 1.0f / ((1ull << bits) - 1) : 0.f;
 }
 
-//convertToFloatPlane's misalignementHandling for a plane of this line size
-bool misalignmentHandlingSample(uint64_t stride, Vship_Sample_t sampleType){
-    return stride%bytesizeSample(sampleType) == 0;
-}
-
 //repackRows (shaders/anyDepthToFloat.slang): rows rows of rowBytes bytes from src, srcPitch apart, to dst, dstPitch
 //apart
 void placeRepackRows(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress dst, uint64_t dstPitch, VkDeviceAddress src, uint64_t srcPitch, uint64_t rowBytes, uint64_t rows){
@@ -58,7 +53,6 @@ void placeConvertToFloatPlane(VshipDeviceHelper* deviceHelper, VkCommandBuffer c
     if (!fp16Support && sampleType == Vship_SampleHALF) throw VshipError(NotSupported, __FILE__, __LINE__, "fp16 not supported in this build");
 
     bool ColorFamchromaPlane = chromaPlane && colorFam == Vship_ColorYUV;
-    bool misalignmentHandling = misalignmentHandlingSample(stride, sampleType);
 
     uint64_t wh = width*height;
     uint64_t th_x = 256;
@@ -66,7 +60,7 @@ void placeConvertToFloatPlane(VshipDeviceHelper* deviceHelper, VkCommandBuffer c
     VkPipeline pipeline = deviceHelper->cachedPipeline["anyDepthToFloat.spv:convertToFloatPlane"];
     uint8_t kernelArguments[128];
     const float fullRangeScale = fullRangeScaleSample(sampleType, libjxlArithmetic);
-    fillKernelArguments(0, kernelArguments, dst, src, stride, width, height, (int)sampleType, (int)range, (int)ColorFamchromaPlane, (int)misalignmentHandling, fullRangeScale);
+    fillKernelArguments(0, kernelArguments, dst, src, stride, width, height, (int)sampleType, (int)range, (int)ColorFamchromaPlane, fullRangeScale);
 
     deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, bl_x, 1, 1);
     deviceHelper->device.placeMemoryBarriers(cmdBuff, {{dst, width*height*sizeof(float), VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT}});
