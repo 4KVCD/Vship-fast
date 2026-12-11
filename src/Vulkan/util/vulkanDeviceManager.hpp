@@ -85,7 +85,8 @@ const std::unordered_map<std::string, std::vector<std::string>> entry_pointsPerS
     {"resizeCVVDP.spv", {"horizontalResizeTranspose"}},
 };
 
-//A device's compute pipelines, addressed 'shaderName':'entrypoint', each made the first time a kernel asks for it.
+//A device's compute pipelines, addressed 'shaderName':'entrypoint', each made the first time a kernel asks for it, once
+//for each set of values given to the entry point's specialization constants (get).
 //Made all at once when the device opened, every process that opens a GPU compiled every metric's kernels (a GPU
 //check needs only kernelTest's, a pass only its metric's): seconds wherever the driver's shader cache could not serve
 //them, as on its first use, after a driver update, or while another process of the same program held that cache.
@@ -95,17 +96,23 @@ class LazyPipelines{
     std::mutex madeLock;
 public:
     explicit LazyPipelines(VkDeviceManager& device) : device(device) {}
-    VkPipeline operator[](const std::string& key){
+    VkPipeline operator[](const std::string& kernel){
+        return get(kernel, {});
+    }
+    //constants: the values of the specialization constants 0, 1, ...
+    VkPipeline get(const std::string& kernel, const std::vector<int>& constants){
+        std::string key = kernel;
+        for (const int constant: constants) key += ":" + std::to_string(constant);
         std::lock_guard<std::mutex> guard(madeLock);
         const auto found = made.find(key);
         if (found != made.end()) return found->second;
-        const size_t colon = key.find(':');
-        const std::string shaderName = key.substr(0, colon);
-        const std::string entry_point = colon == std::string::npos ? std::string() : key.substr(colon + 1);
+        const size_t colon = kernel.find(':');
+        const std::string shaderName = kernel.substr(0, colon);
+        const std::string entry_point = colon == std::string::npos ? std::string() : kernel.substr(colon + 1);
         const auto shader = entry_pointsPerShader.find(shaderName);
         if (shader == entry_pointsPerShader.end() ||
             std::find(shader->second.begin(), shader->second.end(), entry_point) == shader->second.end()) {
-            throw VshipError(HIPError, __FILE__, __LINE__, "no kernel " + key);
+            throw VshipError(HIPError, __FILE__, __LINE__, "no kernel " + kernel);
         }
         std::vector<char>& embedded = shaderNameToByteCode[shaderName];
         std::vector<char> forMetal;
@@ -113,7 +120,7 @@ public:
         VkShaderModule shaderModule = device.loadShaderModule(device.isMoltenVK ? forMetal : embedded);
         VkPipeline pipeline;
         try{
-            pipeline = device.createComputePipeline(shaderModule, entry_point);
+            pipeline = device.createComputePipeline(shaderModule, entry_point, constants);
         } catch (...){
             device.freeShaderModule(shaderModule);
             throw;

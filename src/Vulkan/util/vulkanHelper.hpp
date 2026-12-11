@@ -709,12 +709,18 @@ public:
     void freeShaderModule(VkShaderModule shaderModule){
         vkDestroyShaderModule(device, shaderModule, nullptr);
     }
-    VkPipeline createComputePipeline(VkShaderModule shaderModule, std::string entry_point){
+    //constants: the values of the entry point's specialization constants 0, 1, ...
+    VkPipeline createComputePipeline(VkShaderModule shaderModule, std::string entry_point, const std::vector<int>& constants = {}){
+        std::vector<VkSpecializationMapEntry> constantEntries;
+        for (uint32_t i = 0; i < constants.size(); i++) constantEntries.push_back({i, i*(uint32_t)sizeof(int), sizeof(int)});
+        const VkSpecializationInfo specialization = {(uint32_t)constants.size(), constantEntries.data(), constants.size()*sizeof(int), constants.data()};
+
         VkComputePipelineCreateInfo pipelineCreateInfo = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         pipelineCreateInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         pipelineCreateInfo.stage.module = shaderModule;
         pipelineCreateInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
         pipelineCreateInfo.stage.pName = entry_point.c_str();
+        if (!constants.empty()) pipelineCreateInfo.stage.pSpecializationInfo = &specialization;
         pipelineCreateInfo.layout = pipelineLayout;
         pipelineCreateInfo.pNext = NULL;
 

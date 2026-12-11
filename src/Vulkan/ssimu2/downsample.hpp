@@ -26,9 +26,11 @@ void placeYuvToPyramid(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff,
     const uint32_t zero = 0;
     const int64_t planeSize = getTotalScaleSize(width, height);
 
-    //32x8 threads per workgroup on NVIDIA, 32x16 elsewhere (yuvToPyramidBody)
+    //32x8 threads per workgroup on NVIDIA (yuvToPyramidBody). Elsewhere 32x16, in a pipeline made for the format
+    //(kVerticalMode to kRawLumaFormat in shaders/downsampleSSIMU2.slang): that kernel ignores the format's arguments.
     const bool nvidia = deviceHelper->vendorID == 0x10DE;
-    VkPipeline pipeline = deviceHelper->cachedPipeline[nvidia ? "downsampleSSIMU2.spv:yuvToPyramid8" : "downsampleSSIMU2.spv:yuvToPyramid16"];
+    VkPipeline pipeline = nvidia ? deviceHelper->cachedPipeline["downsampleSSIMU2.spv:yuvToPyramid8"]
+        : deviceHelper->cachedPipeline.get("downsampleSSIMU2.spv:yuvToPyramid16", {conversion.verticalMode, conversion.matrix, conversion.transfer, conversion.libjxlArithmetic, conversion.toPrimaries, conversion.primariesSource, conversion.primariesDestination, conversion.rawLumaFormat});
     uint8_t kernelArguments[128];
     fillKernelArguments(0, kernelArguments, conversion.luma, conversion.chroma1, conversion.chroma2, planes[0], planes[1], planes[2], (uint64_t)width, (uint64_t)height, conversion.verticalMode, (int)conversion.matrix, (int)conversion.transfer, (int)conversion.libjxlArithmetic, (int)conversion.toPrimaries, (int)conversion.primariesSource, (int)conversion.primariesDestination, zero, conversion.rawLuma, conversion.rawLumaFormat, conversion.rawLumaScale);
     deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, (width-1)/tile + 1, (height-1)/tile + 1, 1);
