@@ -85,16 +85,17 @@ float3 blockMean(float3 block[4]){
     return mean;
 }
 
-// The offset of each scale in a plane holding the 6 scales one after the other, and the scales' sizes.
+// The offset of each scale in a plane holding the 6 scales one after the other, and the scales' sizes. 32 bits are
+// faster to compute with and enough for 2^31 samples a plane; placeImageScales sends larger images the other way.
 struct Scales {
-    int64_t offset[6];
-    int64_t width[6];
-    int64_t height[6];
+    int offset[6];
+    int width[6];
+    int height[6];
 };
 
-Scales scalesOf(int64_t width, int64_t height){
+Scales scalesOf(int width, int height){
     Scales scales;
-    int64_t offset = 0;
+    int offset = 0;
     for (int k = 0; k < 6; k++){
         scales.offset[k] = offset;
         scales.width[k] = width;
@@ -106,7 +107,7 @@ Scales scalesOf(int64_t width, int64_t height){
     return scales;
 }
 
-void storeXYB(float* p0, float* p1, float* p2, int64_t index, float3 xyb){
+void storeXYB(float* p0, float* p1, float* p2, int index, float3 xyb){
     p0[index] = xyb.x;
     p1[index] = xyb.y;
     p2[index] = xyb.z;
@@ -140,7 +141,7 @@ void setTilePixel(int index, float3 rgb){
 // of the smaller scales: 32x8 is the fastest on an RTX 3070 and 32x16 on a Radeon 8060S (each 2-6% ahead of the
 // other), so the host picks the entry point by vendor. The work of a thread differs, its arithmetic does not.
 void yuvToPyramidBody<let ROWS : int>(uint3 threadIdx, uint3 blockIdx, float* luma, float* chroma1, float* chroma2, float* p0, float* p1, float* p2, uint64_t width64, uint64_t height64, int verticalMode, Vship_YUVMatrix_t matrix, Vship_TransferFunction_t transfer, int libjxlArithmetic, int toPrimaries, Vship_Primaries_t primariesSource, Vship_Primaries_t primariesDestination, uint zero, uint8_t* rawLuma, int rawLumaFormat, float rawLumaScale){
-    const Scales scales = scalesOf((int64_t)width64, (int64_t)height64);
+    const Scales scales = scalesOf((int)width64, (int)height64);
     const int threadIndex = threadIdx.y*PYRAMID_TILE + threadIdx.x;
 
     // scale 0: this thread's pixels
@@ -148,8 +149,8 @@ void yuvToPyramidBody<let ROWS : int>(uint3 threadIdx, uint3 blockIdx, float* lu
     for (int r = 0; r < PYRAMID_TILE/ROWS; r++){
         const int tx = threadIdx.x;
         const int ty = threadIdx.y + r*ROWS;
-        const int64_t x0 = blockIdx.x*PYRAMID_TILE + tx;
-        const int64_t y0 = blockIdx.y*PYRAMID_TILE + ty;
+        const int x0 = blockIdx.x*PYRAMID_TILE + tx;
+        const int y0 = blockIdx.y*PYRAMID_TILE + ty;
         if (x0 < scales.width[0] && y0 < scales.height[0]){
             const float3 rgb = linearRGB(luma, rawLuma, rawLumaFormat, rawLumaScale, chroma1, chroma2, x0, y0, scales.width[0], scales.height[0], verticalMode, matrix, transfer, libjxlArithmetic, toPrimaries, primariesSource, primariesDestination, zero);
             setTilePixel(ty*PYRAMID_TILE + tx, rgb);
@@ -165,8 +166,8 @@ void yuvToPyramidBody<let ROWS : int>(uint3 threadIdx, uint3 blockIdx, float* lu
         const int n = PYRAMID_TILE >> k;
         const int tx = threadIndex & (n - 1); // n = 2^(5-k)
         const int ty = threadIndex >> (5 - k);
-        const int64_t xk = blockIdx.x*n + tx;
-        const int64_t yk = blockIdx.y*n + ty;
+        const int xk = blockIdx.x*n + tx;
+        const int yk = blockIdx.y*n + ty;
         const bool active = threadIndex < n*n && xk < scales.width[k] && yk < scales.height[k];
         GroupMemoryBarrierWithGroupSync();
         float3 mean = {0.f, 0.f, 0.f};
@@ -175,9 +176,9 @@ void yuvToPyramidBody<let ROWS : int>(uint3 threadIdx, uint3 blockIdx, float* lu
             for (int dy = 0; dy < 2; dy++){
                 for (int dx = 0; dx < 2; dx++){
                     // the tile of scale k-1 starts at 2n*blockIdx in that scale
-                    const int64_t x = min(2*xk + dx, scales.width[k-1] - 1) - 2*n*(int64_t)blockIdx.x;
-                    const int64_t y = min(2*yk + dy, scales.height[k-1] - 1) - 2*n*(int64_t)blockIdx.y;
-                    block[dy*2 + dx] = tilePixel((int)y*PYRAMID_TILE + (int)x);
+                    const int x = min(2*xk + dx, scales.width[k-1] - 1) - 2*n*(int)blockIdx.x;
+                    const int y = min(2*yk + dy, scales.height[k-1] - 1) - 2*n*(int)blockIdx.y;
+                    block[dy*2 + dx] = tilePixel(y*PYRAMID_TILE + x);
                 }
             }
             mean = blockMean(block);

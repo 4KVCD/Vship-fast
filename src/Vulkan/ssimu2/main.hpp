@@ -36,7 +36,8 @@ void placeDownsampleScales(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdB
 //converter allows it, else the converter's own passes then the downsampling ones.
 void placeImageScales(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VshipColorConvert::Converter& converter, VkDeviceAddress converterTemp, VkDeviceAddress planes[3], int64_t width, int64_t height){
     VshipColorConvert::Converter::PixelConversion conversion;
-    if (converter.outputIsPixelConversion() && converter.placeChromaForPixelConversion(cmdBuff, converterTemp, conversion)){
+    const bool fits = getTotalScaleSize(width, height) <= INT32_MAX; //yuvToPyramid's offsets are 32-bit
+    if (fits && converter.outputIsPixelConversion() && converter.placeChromaForPixelConversion(cmdBuff, converterTemp, conversion)){
         placeYuvToPyramid(deviceHelper, cmdBuff, conversion, planes, width, height);
         return;
     }
