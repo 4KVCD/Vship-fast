@@ -11,9 +11,11 @@ library's import library or shared object).
   `-pq` (PQ BT.2020 input). With the environment variable `BENCH_PAD` set, the three tools pass the frames with
   padded lines (w+64 bytes for luma, w/2+32 for chroma, copied in row by row), as a caller with padded lines does;
   the scores must be the same as without it.
-- `formatsweep ref.mkv dist.mkv [start seconds]`: builds 2 frames of 27 input formats (8 to 16-bit and float, limited and
-  full range, every chroma subsampling and location, odd sizes, the YUV matrices, the transfer functions, crop
-  and resize) from a video FFmpeg reads and prints the 3 metrics' scores as exact hex floats, one line per format.
+- `formatsweep ref.mkv dist.mkv [start seconds [device [nocvvdp]]]`: builds 2 frames of 34 input formats (8 to 16-bit and
+  float, limited and full range, every chroma subsampling and location, odd sizes, the YUV matrices, the transfer
+  functions, crop and resize) from a video FFmpeg reads, for the last 4 from extreme pictures instead, and prints the 3
+  metrics' scores as exact hex floats, one line per format. `device` is the GPU's number (0 if not given), and `nocvvdp`
+  leaves CVVDP out.
 - `bench.ps1 -Tool <bench> -Builds <dir1>,<dir2>,... -Rounds 3 -Threads 1`: paired speed runs (Windows
   PowerShell): it alternates the builds so that drift affects them alike, and prints each build's median fps.
   It expects the clips as `$env:TEMP\vship-bench\tg1080_{ref,dis}.yuv` (1920x1080, 8 frames) and
