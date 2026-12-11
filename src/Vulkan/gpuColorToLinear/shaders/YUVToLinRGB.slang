@@ -190,9 +190,9 @@ float upsampledChroma(float* src, int64_t x, int64_t r, int64_t width, int64_t h
 
 // The luma of pixel i: from the uploaded integer plane rawLuma, converted as convertToFloatPlane would (the float
 // went through memory, so it goes through opaque()), or from the float plane luma when rawLuma is null.
-float lumaAt(float* luma, uint8_t* rawLuma, int rawLumaFormat, float rawLumaScale, int64_t i, int64_t width, uint zero){
+float lumaAt(float* luma, uint8_t* rawLuma, int rawLumaFormat, float rawLumaScale, int64_t i, uint zero){
     if (rawLuma == nullptr) return luma[i];
-    return opaque(rawLumaSample(rawLuma, (uint64_t)i, (uint64_t)width, rawLumaFormat, rawLumaScale), zero);
+    return opaque(rawLumaSample(rawLuma, (uint64_t)i, rawLumaFormat, rawLumaScale), zero);
 }
 
 // The pixel at column x of row r as YUV: its luma (lumaAt) and its chroma upsampled to row r (upsampledChroma) from
@@ -200,7 +200,7 @@ float lumaAt(float* luma, uint8_t* rawLuma, int rawLumaFormat, float rawLumaScal
 // operations that produce it with those that use it.
 float3 yuvAt(float* luma, uint8_t* rawLuma, int rawLumaFormat, float rawLumaScale, float* chroma1, float* chroma2, int64_t x, int64_t r, int64_t width, int64_t height, int verticalMode, uint zero){
     const int64_t i = r*width + x;
-    const float3 yuv = {lumaAt(luma, rawLuma, rawLumaFormat, rawLumaScale, i, width, zero), opaque(upsampledChroma(chroma1, x, r, width, height, verticalMode), zero), opaque(upsampledChroma(chroma2, x, r, width, height, verticalMode), zero)};
+    const float3 yuv = {lumaAt(luma, rawLuma, rawLumaFormat, rawLumaScale, i, zero), opaque(upsampledChroma(chroma1, x, r, width, height, verticalMode), zero), opaque(upsampledChroma(chroma2, x, r, width, height, verticalMode), zero)};
     return yuv;
 }
 

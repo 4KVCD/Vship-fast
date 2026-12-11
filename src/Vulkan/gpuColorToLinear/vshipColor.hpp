@@ -60,8 +60,7 @@ class Converter{
     GrowingBuffer<VkDeviceAddress> stagingMemory;
     VkDeviceAddress outPlanes[3]; //plane on which to put the data in the end will be given upfront
     VkDeviceAddress intermediatePlanes[3]; //can be either newly allocated or copy of outPlanes
-    VkDeviceAddress uploadedPlanes[3]; //the input planes as copied by placeUpload, and their line sizes
-    int64_t uploadedLineSize[3];
+    VkDeviceAddress uploadedPlanes[3]; //the input planes as copied by placeUpload
     //The upload's layout, the same for every frame so that kernels recorded once can read it: each plane's rows
     //packed one after the other from uploadOffset[i] of the upload buffer, a multiple of uploadAlignment.
     int64_t uploadLineSize[3];
@@ -223,7 +222,6 @@ public:
         size_t offsetStaging = 0;
         for (uint i = 0; i < 3; i++){
             uploadedPlanes[i] = uploadBuffer + uploadOffset[i];
-            uploadedLineSize[i] = uploadLineSize[i];
             if (lineSize[i] == uploadLineSize[i]){
                 stagedPlanes[i] = 0;
                 deviceHelper->device.memCpyHtoD(uploadCmd, uploadedPlanes[i], src[i], sizes.input[i]);
@@ -245,7 +243,6 @@ public:
             const VkDeviceAddress plane = (VkDeviceAddress)(uintptr_t)inp[i];
             if (lineSize[i] != uploadLineSize[i] || plane % uploadAlignment != 0) throw VshipError(NotSupported, __FILE__, __LINE__, "frames in GPU memory need packed lines and 16-byte aligned planes");
             uploadedPlanes[i] = plane;
-            uploadedLineSize[i] = uploadLineSize[i];
             stagedPlanes[i] = 0;
         }
         if (readsRawLuma()){
@@ -278,7 +275,7 @@ public:
         if (!packed.empty()) deviceHelper->device.placeMemoryBarriers(cmdbuff, packed);
         const uint firstPlane = readsRawLuma() ? 1 : 0;
         for (uint i = firstPlane; i < 3; i++){
-            placeConvertToFloatPlane(deviceHelper, cmdbuff, intermediatePlanes[i], uploadedPlanes[i], uploadedLineSize[i], planeWidth(i), planeHeight(i), source_colorspace.sample, source_colorspace.range, source_colorspace.colorFamily, (bool)(i != 0), libjxlArithmetic);
+            placeConvertToFloatPlane(deviceHelper, cmdbuff, intermediatePlanes[i], uploadedPlanes[i], planeWidth(i)*planeHeight(i), source_colorspace.sample, source_colorspace.range, source_colorspace.colorFamily, (bool)(i != 0), libjxlArithmetic);
         }
         //each uploaded plane read before it is written again (placeDeviceInput's may be in different buffers)
         std::vector<MemoryBarrierPipeline> barriers;

@@ -49,21 +49,21 @@ void placeRepackRows(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, V
     deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, (rowBytes-1)/256+1, rows, 1);
 }
 
-void placeConvertToFloatPlane(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress dst, VkDeviceAddress src, uint64_t stride, uint64_t width, uint64_t height, Vship_Sample_t sampleType, Vship_Range_t range, Vship_ColorFamily_t colorFam, bool chromaPlane, bool libjxlArithmetic = false){
+//The samples of the plane src, its rows packed one after the other, as floats into dst
+void placeConvertToFloatPlane(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress dst, VkDeviceAddress src, uint64_t samples, Vship_Sample_t sampleType, Vship_Range_t range, Vship_ColorFamily_t colorFam, bool chromaPlane, bool libjxlArithmetic = false){
     if (!fp16Support && sampleType == Vship_SampleHALF) throw VshipError(NotSupported, __FILE__, __LINE__, "fp16 not supported in this build");
 
     bool ColorFamchromaPlane = chromaPlane && colorFam == Vship_ColorYUV;
 
-    uint64_t wh = width*height;
     uint64_t th_x = 256;
-    uint64_t bl_x = (wh-1)/th_x + 1;
+    uint64_t bl_x = (samples-1)/th_x + 1;
     VkPipeline pipeline = deviceHelper->cachedPipeline["anyDepthToFloat.spv:convertToFloatPlane"];
     uint8_t kernelArguments[128];
     const float fullRangeScale = fullRangeScaleSample(sampleType, libjxlArithmetic);
-    fillKernelArguments(0, kernelArguments, dst, src, stride, width, height, (int)sampleType, (int)range, (int)ColorFamchromaPlane, fullRangeScale);
+    fillKernelArguments(0, kernelArguments, dst, src, samples, (int)sampleType, (int)range, (int)ColorFamchromaPlane, fullRangeScale);
 
     deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, bl_x, 1, 1);
-    deviceHelper->device.placeMemoryBarriers(cmdBuff, {{dst, width*height*sizeof(float), VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT}});
+    deviceHelper->device.placeMemoryBarriers(cmdBuff, {{dst, samples*sizeof(float), VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT}});
 }
 
 }
