@@ -2,7 +2,7 @@ namespace ssimu2{
 
 //libjxl's weights (tools/ssimulacra2.cc), in its order: for each plane, scale and norm (1, 4), the ssim, ringing
 //(artifact) and blurring (detail lost) maps
-const double weights[108] = {
+constexpr double weights[108] = {
     0.0,
     0.0007376606707406586,
     0.0,
@@ -114,16 +114,39 @@ const double weights[108] = {
 };
 
 constexpr int scoreThreads = 64; //THREADS in shaders/scoreSSIMU2.slang: the columns of one workgroup
-//ROW_GROUP in shaders/scoreSSIMU2.slang: the rows of one workgroup of blurRows. On an M1 Pro 8 rows take 13% less time.
-int scoreRowGroup(const VshipDeviceHelper* deviceHelper){
-    return deviceHelper->device.isMoltenVK ? 8 : 16;
-}
 constexpr int sumsPerWorkgroup = 6; //the sums a blurColumnsAndScore workgroup writes per plane: 3 maps, as is and to the 4th power
-constexpr int scoreSignals = 5; //SIGNALS in shaders/scoreSSIMU2.slang: img1*img1, img2*img2, img1*img2, img1, img2
+constexpr int scoreSignals = 5; //the larger SIGNALS in shaders/scoreSSIMU2.slang: img1*img1, img2*img2, img1*img2, img1, img2
 //final_score's measures: for each plane, scale, norm (1 and 4) and map (ssim, artifact, detail lost)
 constexpr int measuresPerScale = 6;
 constexpr int measuresPerPlane = 6*measuresPerScale;
 constexpr int measureCount = 3*measuresPerPlane;
+
+//Whether the SSIM map of a plane at a scale has a weight in the score, in either norm
+constexpr bool ssimWeighs(int plane, int scale){
+    const int measure = plane*measuresPerPlane + scale*measuresPerScale;
+    return weights[measure] != 0.0 || weights[measure + 3] != 0.0;
+}
+
+//Whether an input's score may be computed without the SSIM maps that have no weight (ssimWeighs). That is exact while the
+//sums of such a map and of its 4th powers are finite, as 0 times them is then 0. Else it is NaN, which final_score makes
+//100. Two things could bring that about:
+// - Pixel values far above 1, as PQ and HLG give beyond the legal codes.
+// - A denominator of the map at exactly 0. It is kC2 (0.0009) plus two variances, which rounding can take below 0. Any
+//   other denominator is at least 2^-34 (floats are that far apart at 0.0009), and the numerator there is of the rounding's
+//   size too: up to 0.01, even a map full of such pixels has finite sums.
+//So rounding alone would have to make up 0.0009, to the last bit. The most found for X and B was 0.00035 at 4320 rows and
+//0.00014 at 7680 columns, over 21 made-up pictures (extremes, stripes, noise) in every mix of the matrices, curves and
+//primaries below, with 4:4:4, 4:2:2 and 4:2:0 chroma. Those are samples, not a bound: the recurrence does not damp its
+//rounding errors, so a picture made for it could reach more. What came near 0.0009 or passed it is therefore left out (a
+//resize 0.00048, SMPTE 240M's curve 0.0009, linear input 0.0019, XYZ primaries 0.0022), and so is all that was not tried.
+bool canSkipUnweightedSsim(const Vship_Colorspace_t& source, int64_t width, int64_t height){
+    const bool integer = source.sample != Vship_SampleFLOAT && source.sample != Vship_SampleHALF;
+    const bool matrix = source.YUVMatrix == Vship_MATRIX_BT709 || source.YUVMatrix == Vship_MATRIX_BT470_BG || source.YUVMatrix == Vship_MATRIX_ST170_M || source.YUVMatrix == Vship_MATRIX_BT2020_NCL;
+    const bool curve = source.transferFunction == Vship_TRC_BT709 || source.transferFunction == Vship_TRC_BT601 || source.transferFunction == Vship_TRC_sRGB;
+    const bool primaries = source.primaries == Vship_PRIMARIES_BT709 || source.primaries == Vship_PRIMARIES_BT470_BG || source.primaries == Vship_PRIMARIES_ST170_M || source.primaries == Vship_PRIMARIES_BT2020;
+    const bool resized = width != source.width - source.crop.left - source.crop.right || height != source.height - source.crop.top - source.crop.bottom;
+    return integer && matrix && curve && primaries && !resized && width <= 7680 && height <= 4320;
+}
 
 //Like libjxl, a scale is only scored when the scale above it (or the image, for the first) is at least 8x8.
 int scoredScales(int64_t width, int64_t height){
@@ -167,10 +190,10 @@ int64_t tempAllocsizeScore(int64_t width, int64_t height){
     return scoreRowsSize(width, height, scoredScales(width, height));
 }
 
-//Blurs the 5 signals of planes firstPlane .. firstPlane+planes-1 at scales firstScale .. firstScale+scales-1 and writes
+//Blurs the signals of planes firstPlane .. firstPlane+planes-1 at scales firstScale .. firstScale+scales-1 and writes
 //their sums of the error maps to sums (Job in shaders/scoreSSIMU2.slang). im1 and im2 are the first planes, planeStride
-//floats apart.
-void placeScoreJobs(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress sums, VkDeviceAddress im1, VkDeviceAddress im2, int64_t planeStride, VkDeviceAddress rows, int64_t rowsSize, int64_t baseWidth, int64_t baseHeight, int firstScale, int scales, int firstPlane, int planes, GaussianHandle& gaussianhandle){
+//floats apart. With skipUnweighted (canSkipUnweightedSsim), only the edge difference maps where no plane's SSIM map weighs.
+void placeScoreJobs(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress sums, VkDeviceAddress im1, VkDeviceAddress im2, int64_t planeStride, VkDeviceAddress rows, int64_t rowsSize, int64_t baseWidth, int64_t baseHeight, int firstScale, int scales, int firstPlane, int planes, bool skipUnweighted, GaussianHandle& gaussianhandle){
     const uint32_t zero = 0;
     uint8_t kernelArguments[128];
     int64_t width = baseWidth;
@@ -180,15 +203,24 @@ void placeScoreJobs(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, Vk
         height = halveSize(height);
     }
 
+    bool ssim = !skipUnweighted;
+    for (int scale = firstScale; scale < firstScale+scales; scale++){
+        for (int plane = firstPlane; plane < firstPlane+planes; plane++) ssim |= ssimWeighs(plane, scale);
+    }
+    const std::string shader = ssim ? "scoreSSIMU2.spv" : "scoreEdgesSSIMU2.spv";
+    //The rows of one workgroup of blurRows (ROW_GROUP). With the 5 signals, 8 rows take 13% less time on an M1 Pro.
+    const bool rows8 = ssim && deviceHelper->device.isMoltenVK;
+    const std::string rowsShader = rows8 ? "scoreRows8SSIMU2.spv" : shader;
+    const int rowGroup = rows8 ? 8 : 16;
+
     fillKernelArguments(0, kernelArguments, im1, im2, rows, gaussianhandle.coefficients_d, planeStride, baseWidth, baseHeight, firstScale, firstPlane, planes, zero);
-    const int rowGroup = scoreRowGroup(deviceHelper);
-    deviceHelper->device.placeKernel(cmdBuff, deviceHelper->cachedPipeline[rowGroup == 8 ? "scoreRows8SSIMU2.spv:blurRows" : "scoreSSIMU2.spv:blurRows"], kernelArguments, (height-1)/rowGroup+1, planes, scales);
+    deviceHelper->device.placeKernel(cmdBuff, deviceHelper->cachedPipeline[rowsShader + ":blurRows"], kernelArguments, (height-1)/rowGroup+1, planes, scales);
     deviceHelper->device.placeMemoryBarriers(cmdBuff, {
         {rows, sizeof(float)*rowsSize, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT}
     });
 
     fillKernelArguments(0, kernelArguments, im1, im2, rows, gaussianhandle.coefficients_d, sums, planeStride, baseWidth, baseHeight, firstScale, firstPlane, planes, zero);
-    deviceHelper->device.placeKernel(cmdBuff, deviceHelper->cachedPipeline["scoreSSIMU2.spv:blurColumnsAndScore"], kernelArguments, (width-1)/scoreThreads+1, planes, scales);
+    deviceHelper->device.placeKernel(cmdBuff, deviceHelper->cachedPipeline[shader + ":blurColumnsAndScore"], kernelArguments, (width-1)/scoreThreads+1, planes, scales);
     deviceHelper->device.placeMemoryBarriers(cmdBuff, {
         {rows, sizeof(float)*rowsSize, VK_ACCESS_2_MEMORY_READ_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT}
     });
@@ -196,15 +228,15 @@ void placeScoreJobs(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, Vk
 
 //Scores every plane of every scored scale; sums_d gets their sums (sumsSize floats), copied to sums on the CPU.
 //The planes of im1 and im2 must be equally spaced.
-void placeAllscore_map(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, float* sums, VkDeviceAddress sums_d, VkDeviceAddress im1[3], VkDeviceAddress im2[3], VkDeviceAddress temp, int64_t basewidth, int64_t baseheight, GaussianHandle& gaussianhandle){
+void placeAllscore_map(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, float* sums, VkDeviceAddress sums_d, VkDeviceAddress im1[3], VkDeviceAddress im2[3], VkDeviceAddress temp, int64_t basewidth, int64_t baseheight, bool skipUnweighted, GaussianHandle& gaussianhandle){
     const int scales = scoredScales(basewidth, baseheight);
     const int64_t planeStride = (int64_t)(im1[1]-im1[0])/sizeof(float);
     const int64_t rowsSize = scoreRowsSize(basewidth, baseheight, scales);
     for (int plane = 0; plane < 3; plane++){
-        placeScoreJobs(deviceHelper, cmdBuff, sums_d, im1[0], im2[0], planeStride, temp, rowsSize, basewidth, baseheight, 0, 1, plane, 1, gaussianhandle);
+        placeScoreJobs(deviceHelper, cmdBuff, sums_d, im1[0], im2[0], planeStride, temp, rowsSize, basewidth, baseheight, 0, 1, plane, 1, skipUnweighted, gaussianhandle);
     }
     if (scales > 1){
-        placeScoreJobs(deviceHelper, cmdBuff, sums_d, im1[0], im2[0], planeStride, temp, rowsSize, basewidth, baseheight, 1, scales-1, 0, 3, gaussianhandle);
+        placeScoreJobs(deviceHelper, cmdBuff, sums_d, im1[0], im2[0], planeStride, temp, rowsSize, basewidth, baseheight, 1, scales-1, 0, 3, skipUnweighted, gaussianhandle);
     }
     deviceHelper->device.placeMemoryBarriers(cmdBuff, {
         {sums_d, sizeof(float)*sumsSize(basewidth, baseheight), VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT}

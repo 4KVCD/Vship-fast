@@ -111,7 +111,8 @@ public:
         //color conversion and scales, then the scores
         placeImageScales(deviceHelper, cmdBuffs[2], converter1, converterTempMemory, src1_d, width, height);
         placeImageScales(deviceHelper, cmdBuffs[2], converter2, converterTempMemory+tempSizeConverter1, src2_d, width, height);
-        placeAllscore_map(deviceHelper, cmdBuffs[2], sumsCPU, sums_d, src1_d, src2_d, temp_d, width, height, gaussianhandle);
+        const bool skipUnweighted = canSkipUnweightedSsim(source_colorspace, width, height) && canSkipUnweightedSsim(source_colorspace2, width, height);
+        placeAllscore_map(deviceHelper, cmdBuffs[2], sumsCPU, sums_d, src1_d, src2_d, temp_d, width, height, skipUnweighted, gaussianhandle);
         endCmdBuffer(cmdBuffs[2]);
 
         fence->synchronize();

@@ -57,6 +57,7 @@ const std::unordered_map<std::string, std::vector<std::string>> entry_pointsPerS
     {"makeXYBSSIMU2.spv", {"rgb_to_positive_xyb"}},
     {"scoreSSIMU2.spv", {"blurRows", "blurColumnsAndScore"}},
     {"scoreRows8SSIMU2.spv", {"blurRows"}},
+    {"scoreEdgesSSIMU2.spv", {"blurRows", "blurColumnsAndScore"}},
     //Butter
     {"separableBlur2Butter.spv", {"separableBlur2", "opsinDynamicsBlur"}},
     {"separableBlur3Butter.spv", {"separableBlur3"}},

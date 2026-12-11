@@ -6,6 +6,10 @@
 // column (blurColumnsAndScore), zero outside the image. Both passes run libjxl's arithmetic in the same order (the
 // rows in libjxl's blocks of 4 outputs) so that they round like libjxl's. blurColumnsAndScore uses each blurred
 // pixel right away for the SSIM and edge difference maps and sums them, and the scores are finished on the CPU.
+//
+// Built with SSIM=1 as above (scoreSSIMU2.spv, and scoreRows8SSIMU2.spv with another ROW_GROUP), and with SSIM=0
+// (scoreEdgesSSIMU2.spv) for the planes whose SSIM map has no weight in the score (ssimWeighs in score.hpp): then only
+// img1 and img2 are blurred, for the edge difference map, and the sums of the SSIM map are 0.
 
 // divide(), and opaque(), through which a product is rounded before it is added, as libjxl rounds it
 import "../../util/shaders/exactMathModule";
@@ -19,7 +23,13 @@ static const int N2 = 36;
 static const int D1 = 39;
 
 static const int RADIUS = 5;  // recursiveGaussianRadius
+#if SSIM
 static const int SIGNALS = 5; // img1*img1, img2*img2, img1*img2, img1, img2
+#else
+static const int SIGNALS = 2; // img1, img2
+#endif
+static const int MEAN1 = SIGNALS - 2; // the signals img1 and img2
+static const int MEAN2 = SIGNALS - 1;
 static const int THREADS = 64;
 // the sums a blurColumnsAndScore workgroup writes per plane: ssim, artifact and detail lost, then their 4th powers
 static const int SUMS_PER_WORKGROUP = 6;
@@ -27,11 +37,11 @@ static const float kC2 = 0.0009f;
 
 // The value of signal s for the pixel values a (img1) and b (img2).
 float signal(int s, float a, float b, uint zero){
+    if (s == MEAN1) return a;
+    if (s == MEAN2) return b;
     if (s == 0) return opaque(a*a, zero);
     if (s == 1) return opaque(b*b, zero);
-    if (s == 2) return opaque(a*b, zero);
-    if (s == 3) return a;
-    return b;
+    return opaque(a*b, zero);
 }
 
 // A dispatch scores the planes firstPlane .. firstPlane + planes - 1 (blockIdx.y) of the scales firstScale ..
@@ -43,7 +53,7 @@ struct Job {
     int width;
     int height;
     uint64_t image;     // offset of the plane at this scale in img1 and img2
-    uint64_t rows;      // offset of the job's 5 blurred planes in rows
+    uint64_t rows;      // offset of the job's SIGNALS blurred planes in rows
     uint64_t sums;      // offset of the job's sums in sums
 };
 
@@ -74,8 +84,8 @@ Job findJob(int64_t planeStride, int64_t baseWidth, int64_t baseHeight, int firs
 
 // Horizontal pass, libjxl's FastGaussian1D. Its recurrence is a sum of TERMS independent recurrences, added up per
 // output: a workgroup takes ROW_GROUP rows and gives each (signal, term) pair ROW_GROUP threads, one row each. The
-// rows go through shared memory CHUNK columns at a time so that the image is read and the 5 blurred planes written
-// coalesced. ROW_GROUP is 16, and 8 for Metal, in a build of its own (scoreRowGroup in score.hpp).
+// rows go through shared memory CHUNK columns at a time so that the image is read and the blurred planes written
+// coalesced. ROW_GROUP is 16, and 8 for Metal, in a build of its own (placeScoreJobs in score.hpp).
 static const int TERMS = 3;
 // 16 rather than 32: the shared memory of a workgroup halves, so twice as many fit on a Radeon 8060S to hide the
 // latency of the serial recurrence. A multiple of 4, so libjxl's blocks of 4 outputs never straddle two chunks.
@@ -87,7 +97,7 @@ static const int ROW_THREADS = ROW_GROUP*SIGNALS*TERMS;
 groupshared float signalsIn[SIGNALS][ROW_GROUP*IN_PITCH];
 groupshared float termsOut[SIGNALS*TERMS][ROW_GROUP*OUT_PITCH]; // term k of signal s at s*TERMS + k
 
-// A chunk's inputs, read into registers by loadChunk with all the loads in flight at once, and stored as the 5 signals
+// A chunk's inputs, read into registers by loadChunk with all the loads in flight at once, and stored as the signals
 // into signalsIn by storeChunk: the next chunk is read while the current one is blurred, so the wait for memory is
 // hidden, and each signal value is computed once instead of by each of its terms' threads.
 static const int CHUNK_LOADS = (ROW_GROUP*CHUNK_IN + ROW_THREADS - 1)/ROW_THREADS;
@@ -219,7 +229,7 @@ static const int COLUMN_GROUP = THREADS;
 static const int ROW_CHUNK = 8;
 static const int MAP_ROWS = (ROW_CHUNK + SIGNALS - 1)/SIGNALS; // the rows of a chunk whose maps one thread computes
 groupshared float blurredChunk[SIGNALS][ROW_CHUNK*COLUMN_GROUP];
-groupshared float valuesChunk[3][ROW_CHUNK*COLUMN_GROUP]; // ssim, artifact, detail lost
+groupshared float valuesChunk[3][ROW_CHUNK*COLUMN_GROUP]; // ssim (SSIM=1), artifact, detail lost
 groupshared float columnSums[SUMS_PER_WORKGROUP][COLUMN_GROUP];
 
 // A chunk's memory reads are issued together into registers, the next chunk's while the current one is computed,
@@ -269,14 +279,20 @@ void warmUpRecurrence(float* plane, int width, int height, float n2[3], float d1
 }
 
 // Adds the chunk's rows of this thread's column to its compensated (Kahan) sums: the 3 maps and their 4th powers
+// (with SSIM=0 the ssim map's stay 0)
 void addKahan(int lane, int rowsInChunk, inout float total[SUMS_PER_WORKGROUP], inout float compensation[SUMS_PER_WORKGROUP]){
     for (int rr = 0; rr < rowsInChunk; rr++){
+#if SSIM
         const float ssim = valuesChunk[0][rr*COLUMN_GROUP + lane];
+#else
+        const float ssim = 0.0f;
+#endif
         const float artifact = valuesChunk[1][rr*COLUMN_GROUP + lane];
         const float detailLost = valuesChunk[2][rr*COLUMN_GROUP + lane];
         const float values[SUMS_PER_WORKGROUP] = {ssim, artifact, detailLost, (ssim*ssim)*(ssim*ssim), (artifact*artifact)*(artifact*artifact), (detailLost*detailLost)*(detailLost*detailLost)};
         [ForceUnroll]
         for (int i = 0; i < SUMS_PER_WORKGROUP; i++){
+            if (!SSIM && i % 3 == 0) continue;
             const float v = values[i] - compensation[i];
             const float t = total[i] + v;
             compensation[i] = (t - total[i]) - v;
@@ -285,6 +301,7 @@ void addKahan(int lane, int rowsInChunk, inout float total[SUMS_PER_WORKGROUP], 
     }
 }
 
+#if SSIM
 // libjxl's SSIMMap for one pixel: its blurred signals at index of blurredChunk (img1*img1, img2*img2, img1*img2)
 // and their means mu1 and mu2
 float ssimMap(int index, float mu1, float mu2, uint zero){
@@ -297,6 +314,7 @@ float ssimMap(int index, float mu1, float mu2, uint zero){
     const float denom_s = ((blurredChunk[0][index] - mu11) + (blurredChunk[1][index] - mu22)) + kC2;
     return max(1.0f - divide(opaque(num_m*num_s, zero), denom_s), 0.0f);
 }
+#endif
 
 // libjxl's EdgeDiffMap for one pixel: pixel1 and pixel2 with their means mu1 and mu2 give
 // (1 + |img2 - mu2|)/(1 + |img1 - mu1|) - 1, written as a difference over 1 + |img1 - mu1| so that float keeps the
@@ -387,10 +405,12 @@ void blurColumnsAndScore(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV
             const int rr = s + m*SIGNALS;
             if (rr < rowsInChunk){
                 const int index = rr*COLUMN_GROUP + lane;
-                const float mu1 = blurredChunk[3][index];
-                const float mu2 = blurredChunk[4][index];
+                const float mu1 = blurredChunk[MEAN1][index];
+                const float mu2 = blurredChunk[MEAN2][index];
                 const float d = edgeDiffMap(chunkPixels1[m], chunkPixels2[m], mu1, mu2);
+#if SSIM
                 valuesChunk[0][index] = ssimMap(index, mu1, mu2, zero);
+#endif
                 valuesChunk[1][index] = max(d, 0.0f);  // artifact
                 valuesChunk[2][index] = max(-d, 0.0f); // detail lost
             }
