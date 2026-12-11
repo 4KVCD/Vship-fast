@@ -114,7 +114,10 @@ const double weights[108] = {
 };
 
 constexpr int scoreThreads = 64; //THREADS in shaders/scoreSSIMU2.slang: the columns of one workgroup
-constexpr int scoreRowGroup = 16; //ROW_GROUP in shaders/scoreSSIMU2.slang: the rows of one workgroup of blurRows
+//ROW_GROUP in shaders/scoreSSIMU2.slang: the rows of one workgroup of blurRows. On an M1 Pro 8 rows take 13% less time.
+int scoreRowGroup(const VshipDeviceHelper* deviceHelper){
+    return deviceHelper->device.isMoltenVK ? 8 : 16;
+}
 constexpr int sumsPerWorkgroup = 6; //the sums a blurColumnsAndScore workgroup writes per plane: 3 maps, as is and to the 4th power
 constexpr int scoreSignals = 5; //SIGNALS in shaders/scoreSSIMU2.slang: img1*img1, img2*img2, img1*img2, img1, img2
 //final_score's measures: for each plane, scale, norm (1 and 4) and map (ssim, artifact, detail lost)
@@ -178,7 +181,8 @@ void placeScoreJobs(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, Vk
     }
 
     fillKernelArguments(0, kernelArguments, im1, im2, rows, gaussianhandle.coefficients_d, planeStride, baseWidth, baseHeight, firstScale, firstPlane, planes, zero);
-    deviceHelper->device.placeKernel(cmdBuff, deviceHelper->cachedPipeline["scoreSSIMU2.spv:blurRows"], kernelArguments, (height-1)/scoreRowGroup+1, planes, scales);
+    const int rowGroup = scoreRowGroup(deviceHelper);
+    deviceHelper->device.placeKernel(cmdBuff, deviceHelper->cachedPipeline[rowGroup == 8 ? "scoreRows8SSIMU2.spv:blurRows" : "scoreSSIMU2.spv:blurRows"], kernelArguments, (height-1)/rowGroup+1, planes, scales);
     deviceHelper->device.placeMemoryBarriers(cmdBuff, {
         {rows, sizeof(float)*rowsSize, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT}
     });

@@ -75,9 +75,8 @@ Job findJob(int64_t planeStride, int64_t baseWidth, int64_t baseHeight, int firs
 // Horizontal pass, libjxl's FastGaussian1D. Its recurrence is a sum of TERMS independent recurrences, added up per
 // output: a workgroup takes ROW_GROUP rows and gives each (signal, term) pair ROW_GROUP threads, one row each. The
 // rows go through shared memory CHUNK columns at a time so that the image is read and the 5 blurred planes written
-// coalesced.
+// coalesced. ROW_GROUP is 16, and 8 for Metal, in a build of its own (scoreRowGroup in score.hpp).
 static const int TERMS = 3;
-static const int ROW_GROUP = 16;
 // 16 rather than 32: the shared memory of a workgroup halves, so twice as many fit on a Radeon 8060S to hide the
 // latency of the serial recurrence. A multiple of 4, so libjxl's blocks of 4 outputs never straddle two chunks.
 static const int CHUNK = 16;
