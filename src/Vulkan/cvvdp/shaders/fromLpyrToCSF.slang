@@ -44,8 +44,13 @@ void loadInputTile(float* plane1, float* plane2, int64_t base_x, int64_t base_y,
         if (i < 23*23){
             const int64_t x = base_x-4 + (i%23);
             const int64_t y = base_y-4 + (i/23);
-            loaded[m].x = reducePadded(plane1, (int)x, (int)y, (int)width, (int)height);
-            loaded[m].y = reducePadded(plane2, (int)x, (int)y, (int)width, (int)height);
+            if (base_x >= 4 && base_y >= 4 && base_x + 18 < width && base_y + 18 < height) {
+                const int64_t index = y*width + x;
+                loaded[m] = float2(plane1[index], plane2[index]);
+            } else {
+                loaded[m].x = reducePadded(plane1, (int)x, (int)y, (int)width, (int)height);
+                loaded[m].y = reducePadded(plane2, (int)x, (int)y, (int)width, (int)height);
+            }
         }
     }
 }

@@ -73,14 +73,16 @@ int64_t reflect(int64_t x, int64_t size){
 // min(|src1|, |src2|) of this thread's 4 pixels of the 16x16 block and its halo of 8 pixels, reflected at the
 // borders, in the order tampon takes them: (dy, dx) = (0, 0), (0, 16), (16, 0), (16, 16).
 float4 GaussianSmartLoadMinAbs(const int thx, const int thy, float* src1, float* src2, int64_t x, int64_t y, int64_t width, int64_t height){
-    const int64_t tampon_base_x = x - thx - 8;
-    const int64_t tampon_base_y = y - thy - 8;
+    // A 32 by 32 halo uses just two columns and two rows per lane.
+    const int64_t left = reflect(x-8, width);
+    const int64_t right = reflect(x+8, width);
+    const int64_t top = reflect(y-8, height)*width;
+    const int64_t bottom = reflect(y+8, height)*width;
+    const int64_t indices[4] = {top+left, top+right, bottom+left, bottom+right};
     float4 values;
     [ForceUnroll]
     for (int k = 0; k < 4; k++){
-        const int dy = 16*(k/2);
-        const int dx = 16*(k%2);
-        const int64_t pixel = reflect(tampon_base_y + thy + dy, height)*width + reflect(tampon_base_x + thx + dx, width);
+        const int64_t pixel = indices[k];
         values[k] = min(abs(src1[pixel]), abs(src2[pixel]));
     }
     return values;
