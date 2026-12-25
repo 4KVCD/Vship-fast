@@ -5,7 +5,7 @@ namespace butter{
 //kernel also writes the image's half scale there (the mean of each 2x2 block of each plane, the 3 planes one after
 //the other).
 void placeOpsinDynamicsImage(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress src[3], VkDeviceAddress dst[3], uint64_t width, uint64_t height, GaussianHandle& gaussianHandle, float intensity_multiplier, VkDeviceAddress halfScale = 0){
-    VkPipeline pipeline = deviceHelper->cachedPipeline["separableBlur2Butter.spv:opsinDynamicsBlur"];
+    VkPipeline pipeline = deviceHelper->cachedPipeline[separableBlurShader(deviceHelper, 2) + ":opsinDynamicsBlur"];
     uint8_t kernelArguments[128];
     const int writeHalfScale = (halfScale != 0) ? 1 : 0;
     fillKernelArguments(0, kernelArguments, src[0], src[1], src[2], dst[0], dst[1], dst[2], width, height, gaussianHandle.get(0), intensity_multiplier, halfScale, writeHalfScale);

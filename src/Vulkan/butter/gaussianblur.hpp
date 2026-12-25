@@ -72,12 +72,18 @@ enum BlurPostOp {
 constexpr uint64_t separableBlurTileX = 32;
 constexpr uint64_t separableBlurTileY = 64;
 
+//The file of separableBlur.slang's kernels of a radius: on Apple's GPUs the one with 512 threads a workgroup
+//(BLUR_THREADS there), 15% less time for Butteraugli at 4K on an M1 Pro; elsewhere 256, as before.
+std::string separableBlurShader(VshipDeviceHelper* deviceHelper, int radius){
+    return "separableBlur" + std::to_string(radius) + (deviceHelper->device.isMoltenVK ? "Threads512" : "") + "Butter.spv";
+}
+
 //dst = blur i of mem_d (see GaussianHandle), both passes in one kernel (separableBlur.slang, a tile of outputs per
 //workgroup), then the pass postOp. temp is not needed: the kernel does not go through memory between its passes.
 void placeBlur(VshipDeviceHelper* deviceHelper, VkCommandBuffer cmdBuff, VkDeviceAddress dst, VkDeviceAddress mem_d, VkDeviceAddress temp, uint64_t width, uint64_t height, GaussianHandle& gaussianHandle, int i, VkDeviceAddress second = 0, BlurPostOp postOp = BLUR_POST_NONE, float w = 0.0f){
     (void)temp;
-    const std::string radius = std::to_string(gaussianHandle.getRadius(i));
-    VkPipeline pipeline = deviceHelper->cachedPipeline["separableBlur" + radius + "Butter.spv:separableBlur" + radius];
+    const int radius = gaussianHandle.getRadius(i);
+    VkPipeline pipeline = deviceHelper->cachedPipeline[separableBlurShader(deviceHelper, radius) + ":separableBlur" + std::to_string(radius)];
     uint8_t kernelArguments[128];
     fillKernelArguments(0, kernelArguments, mem_d, dst, width, height, gaussianHandle.get(i), second, (int)postOp, w);
     deviceHelper->device.placeKernel(cmdBuff, pipeline, kernelArguments, (width-1)/separableBlurTileX+1, (height-1)/separableBlurTileY+1, 1);

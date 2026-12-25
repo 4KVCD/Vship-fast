@@ -46,7 +46,13 @@ static const int FIRST_PAIRS = (R < 4) ? R : 4; // the pairs that start libjxl's
 // 32x64 rather than 64x32: fewer halo rows per output for the large radii
 static const int TILE_X = 32;
 static const int TILE_Y = 64;
-static const int THREADS = 256;
+// 256 threads a workgroup, 512 on Apple's GPUs (the Threads512 files, -DBLUR_THREADS=512): there the shared tile
+// (25 KB at radius 16) leaves room for one or two workgroups a core, and twice the threads hide more latency. It
+// must divide TILE_X*TILE_Y/4 (storeHalfScale) and be a multiple of TILE_X; the arithmetic does not depend on it.
+#ifndef BLUR_THREADS
+#define BLUR_THREADS 256
+#endif
+static const int THREADS = BLUR_THREADS;
 
 // the passes separableBlur can do after the blur (postOp), as BlurPostOp in gaussianblur.hpp
 static const int POST_NONE = 0;
