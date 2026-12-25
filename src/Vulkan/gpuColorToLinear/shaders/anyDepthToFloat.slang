@@ -67,7 +67,7 @@ void convertToFloatPlane(uint3 threadIdx : SV_GroupThreadID, uint3 blockIdx : SV
     output_plane[x] = val;
 }
 
-// Packs rows rows of rowBytes bytes, srcPitch bytes apart in src, into dst, dstPitch bytes apart: the upload of a
+// Packs each row of rowBytes bytes, srcPitch bytes apart in src, into dst, dstPitch bytes apart: the upload of a
 // plane with padded lines into the upload's layout. A thread per byte, blockIdx.y the row.
 [shader("compute")]
 [numthreads(256, 1, 1)]
