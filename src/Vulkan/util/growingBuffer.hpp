@@ -5,9 +5,9 @@
 
 #include "vulkanDeviceManager.hpp"
 
-//A buffer made larger when a frame needs more than the ones before it; its content is not kept then. Pointer says which
-//memory: VkDeviceAddress the GPU's, a pointer the CPU's pinned memory.
-//destroy() frees it, no destructor: a metric frees its memory in an order of its own.
+// Grow-only buffer that reallocates (without preserving contents) whenever a frame needs more space.
+// `Pointer` selects device memory (`VkDeviceAddress`) or pinned host memory (raw pointer).
+// Freed explicitly via `destroy()` (no destructor, since each metric controls its own teardown order).
 template <typename Pointer>
 class GrowingBuffer{
     static constexpr bool onGpu = std::is_same_v<Pointer, VkDeviceAddress>;
@@ -16,7 +16,7 @@ class GrowingBuffer{
 public:
     Pointer get(VshipDeviceHelper* deviceHelper, size_t needed){
         if (needed > size){
-            destroy(deviceHelper); //first, so that the two never take memory at once
+            destroy(deviceHelper); // Free old allocation first so old and new never coexist in memory.
             if constexpr (onGpu){
                 memory = deviceHelper->device.mallocDevice(needed);
             } else {

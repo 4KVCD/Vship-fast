@@ -151,11 +151,11 @@ inline bool appendZMember(std::vector<Instruction>& module, const ModuleTypes& t
     return true;
 }
 
-//The function module[f .. end-1] with z loaded first and every float product turned into fma(a, b, z), appended to
-//functions; false for a product the rewrite cannot express (products of matrices and dot products would need
-//expanding; our shaders have none)
+// Rewrites function `module[f .. end-1]` to load `z` upfront and replace each float multiply with
+// `fma(a, b, z)`, appending the result to `functions`. Returns false if an unsupported product
+// (matrix multiply or dot product) is encountered; our shaders do not use them.
 inline bool rewriteFunction(const std::vector<Instruction>& module, size_t f, size_t end, const ModuleTypes& types, std::unordered_map<uint32_t, uint32_t>& zMemberIndex, Additions& add, std::vector<Instruction>& functions){
-    //this function's push-constant block: the one it reads, any if it reads none (it then only needs z)
+    // Locate the push-constant block accessed by this function (or fall back to the first block if none).
     uint32_t block = types.pushBlock.begin()->first;
     for (size_t k = f; k < end; k++){
         const Instruction& i = module[k];
